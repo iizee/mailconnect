@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none" role="img" aria-labelledby="title desc">
+  <title id="title">Zaksys Mail Connect</title>
+  <desc id="desc">A white envelope with a connected mint green circuit and sparkle on a deep teal rounded square.</desc>
+  <defs>
+    <linearGradient id="bg" x1="50" y1="20" x2="470" y2="500" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#123E49"/><stop offset="1" stop-color="#09252D"/>
+    </linearGradient>
+    <linearGradient id="mint" x1="260" y1="340" x2="435" y2="100" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2BD5B0"/><stop offset="1" stop-color="#91F7D0"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <!-- The open right edge becomes an automation circuit. -->
+  <path d="M301 162H134c-16.6 0-30 13.4-30 30v139c0 16.6 13.4 30 30 30h183c16.6 0 30-13.4 30-30v-52" stroke="#F4FCFA" stroke-width="25" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="m118 184 108 85 75-59" stroke="#F4FCFA" stroke-width="25" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Connection branch and endpoint. -->
+  <path d="M226 269h103c20.4 0 37-16.6 37-37v-20" stroke="url(#mint)" stroke-width="25" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="366" cy="195" r="17" fill="#123641" stroke="#72F2C7" stroke-width="11"/>
+  <!-- AI sparkle, deliberately independent of any third-party brand mark. -->
+  <path d="M374 79c5 31 19 45 50 50-31 5-45 19-50 50-5-31-19-45-50-50 31-5 45-19 50-50Z" fill="#91F7D0"/>
+</svg>
