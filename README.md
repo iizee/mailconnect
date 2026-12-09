@@ -18,6 +18,18 @@ Use the existing local MySQL database and application key. Apply migrations with
 
 An authorized operator can use the same protected CLI procedure with a different email address to provision an additional administrator. Each run provisions at most one administrator. Rerunning for an existing email preserves that account's password and active status. Existing accounts are disabled by default when the `is_active` migration is applied.
 
+## Phase 1.2 private connector status
+
+| Gate | Status and evidence |
+| --- | --- |
+| Passport schema and signing keys | Passed locally. `php -d extension=sodium artisan migrate --no-interaction` applied the Passport authorization code, access token, refresh token, client, and device code migrations to development MySQL. `php -d extension=sodium artisan passport:keys --no-interaction` generated keys in ignored local storage. |
+| OAuth and MCP | Passed locally. `php -d extension=sodium artisan test --compact` passed 28 tests and 208 assertions. The MCP wire tests covered discovery, login and consent, S256 exchange, client and resource binding, scope challenges, refresh rotation, revocation, expiry, inactive accounts, independent administrator identities, tool calls, and the HTML resource. |
+| Embedded proof of concept | Passed locally. `npm run typecheck` and `npm run build` passed. Headless Chrome displayed the built React widget in a sandboxed iframe and verified the button's MCP tool round-trip against a simulated host. |
+| Manual deployment | Pending developer confirmation and the public HTTPS endpoint. |
+| Private ChatGPT Business connection | Pending. The target workspace must verify OAuth, widget rendering, and the authenticated button call before Phase 1.3. |
+
+The connector uses Laravel MCP 1.3 and Passport 13.13. Set `APP_URL` to the canonical origin and use a provisioned Passport client ID in `MCP_OAUTH_CLIENT_ID`. Register the exact callback URI provided by ChatGPT for the private connection. Passport reads keys from local storage or from `PASSPORT_PRIVATE_KEY` and `PASSPORT_PUBLIC_KEY`. PHP needs OpenSSL and Sodium. Access tokens expire after 15 minutes. Rotating refresh tokens expire after 30 days. An authorized operator can revoke one administrator's grants with `php artisan mcp:revoke <admin-id> --no-interaction`.
+
 ## About Laravel
 
 Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:

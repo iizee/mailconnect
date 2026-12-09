@@ -1,0 +1,243 @@
+<?php
+
+use App\Mcp\OAuth\ConnectorOAuth;
+use App\Mcp\OAuth\ResourceAccessToken;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Testing\TestResponse;
+use Laravel\Passport\Bridge\AccessTokenRepository;
+use Laravel\Passport\Bridge\ClientRepository as OAuthClientRepository;
+use Laravel\Passport\ClientRepository;
+use Laravel\Passport\Passport;
+use League\OAuth2\Server\AuthorizationServer;
+use League\OAuth2\Server\CryptKey;
+use phpseclib4\Crypt\RSA;
+use Tests\TestCase;
+
+uses(RefreshDatabase::class);
+
+beforeEach(function () {
+    $this->withoutVite();
+    $key = RSA::createKey(2048);
+    config([
+        'app.url' => 'http://localhost',
+        'passport.private_key' => (string) $key,
+        'passport.public_key' => (string) $key->getPublicKey(),
+    ]);
+    $this->callback = 'https://chatgpt.com/connector/oauth/test-connection';
+    $this->client = app(ClientRepository::class)->createAuthorizationCodeGrantClient('ChatGPT', [$this->callback], confidential: false);
+    config(['mcp.client_id' => $this->client->id]);
+    $this->verifier = str_repeat('a', 64);
+    $this->resource = 'http://localhost/mcp';
+});
+
+function mcpAuthorizationUrl(TestCase $test, array $overrides = []): string
+{
+    $query = array_replace([
+        'client_id' => $test->client->id,
+        'redirect_uri' => $test->callback,
+        'response_type' => 'code',
+        'scope' => 'mcp:use',
+        'state' => 'client-state',
+        'code_challenge' => rtrim(strtr(base64_encode(hash('sha256', $test->verifier, true)), '+/', '-_'), '='),
+        'code_challenge_method' => 'S256',
+        'resource' => $test->resource,
+    ], $overrides);
+    ksort($query);
+
+    return '/oauth/authorize?'.http_build_query($query);
+}
+
+function mcpApprove(TestCase $test, User $admin): string
+{
+    $test->actingAs($admin, 'web')->get(mcpAuthorizationUrl($test))
+        ->assertOk()->assertSeeText('Allow ChatGPT')->assertSeeText($admin->name);
+    $response = $test->post('/oauth/authorize', ['auth_token' => session('authToken')])->assertRedirect();
+    parse_str(parse_url($response->headers->get('Location'), PHP_URL_QUERY), $query);
+    expect($query['state'])->toBe('client-state');
+
+    return $query['code'];
+}
+
+function mcpExchange(TestCase $test, string $code, array $overrides = []): TestResponse
+{
+    return $test->post('/oauth/token', array_replace([
+        'grant_type' => 'authorization_code',
+        'client_id' => $test->client->id,
+        'redirect_uri' => $test->callback,
+        'code' => $code,
+        'code_verifier' => $test->verifier,
+        'resource' => $test->resource,
+    ], $overrides), ['Accept' => 'application/json']);
+}
+
+function mcpRefresh(TestCase $test, string $token): TestResponse
+{
+    return $test->post('/oauth/token', [
+        'grant_type' => 'refresh_token',
+        'client_id' => $test->client->id,
+        'refresh_token' => $token,
+        'resource' => $test->resource,
+    ], ['Accept' => 'application/json']);
+}
+
+function mcpRequest(TestCase $test, string $method, array $params = [], ?string $bearer = null): TestResponse
+{
+    auth()->guard('api')->forgetUser();
+    $headers = [
+        'Accept' => 'application/json, text/event-stream',
+        'MCP-Protocol-Version' => '2025-11-25',
+    ];
+    if ($bearer !== null) {
+        $headers['Authorization'] = 'Bearer '.$bearer;
+    }
+
+    return $test->postJson('/mcp', [
+        'jsonrpc' => '2.0',
+        'id' => 1,
+        'method' => $method,
+        'params' => (object) $params,
+    ], $headers);
+}
+
+test('discovery advertises the canonical MCP resource and Passport code flow', function () {
+    foreach (['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'] as $path) {
+        $this->getJson($path)->assertExactJson([
+            'resource' => $this->resource,
+            'authorization_servers' => ['http://localhost'],
+            'scopes_supported' => ['mcp:use'],
+            'bearer_methods_supported' => ['header'],
+        ]);
+    }
+    $this->getJson('/.well-known/oauth-authorization-server')
+        ->assertJsonPath('issuer', 'http://localhost')
+        ->assertJsonPath('code_challenge_methods_supported', ['S256'])
+        ->assertJsonPath('grant_types_supported', ['authorization_code', 'refresh_token'])
+        ->assertJsonMissingPath('registration_endpoint');
+    $this->postJson('/oauth/register')->assertNotFound();
+});
+
+test('a guest signs in and can explicitly deny the OAuth request', function () {
+    $admin = User::factory()->create();
+    $url = mcpAuthorizationUrl($this);
+    $this->get($url)->assertRedirect('/login');
+    $this->post('/login', ['email' => $admin->email, 'password' => 'password'])->assertRedirect(url($url));
+    $this->post('/oauth/authorize', ['auth_token' => 'missing-grant'])->assertForbidden();
+    $this->withoutVite()->get($url)->assertOk();
+    $response = $this->delete('/oauth/authorize', ['auth_token' => session('authToken')])->assertRedirect();
+    expect($response->headers->get('Location'))->toStartWith($this->callback.'?')->toContain('error=access_denied');
+    expect(Passport::authCode()->count())->toBe(0);
+});
+
+test('OAuth rejects incorrect client redirect PKCE and resource parameters', function () {
+    foreach ([
+        ['client_id' => 'unapproved'],
+        ['redirect_uri' => 'https://chatgpt.com/connector/oauth/different'],
+        ['code_challenge_method' => 'plain'],
+        ['code_challenge' => ''],
+        ['resource' => 'https://different.example/mcp'],
+        ['scope' => 'other'],
+    ] as $overrides) {
+        $this->getJson(mcpAuthorizationUrl($this, $overrides))->assertBadRequest();
+    }
+});
+
+test('OAuth grants identify the right administrator and authorize MCP tools and UI', function () {
+    $admin = User::factory()->create();
+    $code = mcpApprove($this, $admin);
+    $this->withoutVite()->get(mcpAuthorizationUrl($this))->assertOk()->assertSeeText('Allow ChatGPT');
+    mcpExchange($this, $code, ['code_verifier' => str_repeat('b', 64)])->assertBadRequest();
+    mcpExchange($this, $code, ['resource' => 'https://another.example/mcp'])->assertBadRequest()->assertJsonPath('error', 'invalid_target');
+    $token = mcpExchange($this, $code)->assertOk()->json('access_token');
+    mcpExchange($this, $code)->assertBadRequest();
+
+    mcpRequest($this, 'initialize', ['protocolVersion' => '2025-11-25', 'capabilities' => (object) [], 'clientInfo' => ['name' => 'Pest MCP client', 'version' => '1']])
+        ->assertUnauthorized()->assertHeader('WWW-Authenticate', 'Bearer resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp", scope="mcp:use"');
+    mcpRequest($this, 'initialize', ['protocolVersion' => '2025-11-25', 'capabilities' => (object) [], 'clientInfo' => ['name' => 'Pest MCP client', 'version' => '1']], $token)
+        ->assertOk()->assertJsonPath('result.serverInfo.name', 'Zaksys Mail Connect');
+    mcpRequest($this, 'tools/list', bearer: $token)->assertOk()
+        ->assertJsonCount(2, 'result.tools')
+        ->assertJsonPath('result.tools.0.securitySchemes.0.scopes', ['mcp:use'])
+        ->assertJsonPath('result.tools.0._meta.securitySchemes.0.type', 'oauth2')
+        ->assertJsonPath('result.tools.1._meta.ui.resourceUri', 'ui://zaksys/admin-settings.html');
+    $profile = mcpRequest($this, 'tools/call', ['name' => 'get_admin_profile'], $token)->assertOk();
+    expect($profile->json('result.structuredContent'))->toBe(['displayName' => $admin->name]);
+    $profile->assertDontSee($admin->email)->assertDontSee($token);
+    mcpRequest($this, 'tools/call', ['name' => 'open_admin_settings'], $token)->assertOk()
+        ->assertJsonPath('result.structuredContent.displayName', $admin->name)
+        ->assertJsonPath('result._meta.ui.resourceUri', 'ui://zaksys/admin-settings.html');
+    mcpRequest($this, 'resources/list', bearer: $token)->assertOk()
+        ->assertJsonPath('result.resources.0.uri', 'ui://zaksys/admin-settings.html');
+    mcpRequest($this, 'resources/read', ['uri' => 'ui://zaksys/admin-settings.html'])->assertUnauthorized();
+    $otherAdmin = User::factory()->create();
+    $otherToken = mcpExchange($this, mcpApprove($this, $otherAdmin))->assertOk()->json('access_token');
+    mcpRequest($this, 'tools/call', ['name' => 'get_admin_profile'], $otherToken)
+        ->assertJsonPath('result.structuredContent.displayName', $otherAdmin->name);
+});
+
+test('the authenticated UI resource contains the built React card and MCP bridge', function () {
+    $admin = User::factory()->create();
+    $token = mcpExchange($this, mcpApprove($this, $admin))->assertOk()->json('access_token');
+
+    $this->withVite();
+
+    $resource = mcpRequest($this, 'resources/read', ['uri' => 'ui://zaksys/admin-settings.html'], $token)->assertOk()
+        ->assertJsonPath('result.contents.0.uri', 'ui://zaksys/admin-settings.html')
+        ->assertJsonPath('result.contents.0.mimeType', 'text/html;profile=mcp-app');
+
+    expect($resource->json('result.contents.0.text'))
+        ->toContain('data-mcp-app', 'Check connection', 'get_admin_profile', 'ui/initialize', 'ui/notifications/tool-result')
+        ->not->toContain($token, $admin->name, 'vite/client', '<script src=');
+})->skip(fn (): bool => ! is_file(public_path('build/manifest.json')), 'Build the frontend to verify the production MCP resource.');
+
+test('a token missing the MCP scope gets the appropriate transport or tool challenge', function () {
+    $admin = User::factory()->create();
+    $client = app(OAuthClientRepository::class)->getClientEntity($this->client->id);
+    $token = new ResourceAccessToken((string) $admin->id, [], $client);
+    $token->setIdentifier(str_repeat('1', 80));
+    $token->setExpiryDateTime(new DateTimeImmutable('+10 minutes'));
+    $token->setPrivateKey(new CryptKey(config('passport.private_key'), null, false));
+    app(AccessTokenRepository::class)->persistNewAccessToken($token);
+
+    mcpRequest($this, 'resources/read', ['uri' => 'ui://zaksys/admin-settings.html'], $token->toString())
+        ->assertForbidden()->assertHeader('WWW-Authenticate', ConnectorOAuth::challenge().', error="insufficient_scope", error_description="Authorize MCP access to continue"');
+    $tool = mcpRequest($this, 'tools/call', ['name' => 'get_admin_profile'], $token->toString())->assertOk()
+        ->assertJsonPath('result.isError', true)->assertJsonMissingPath('result.structuredContent');
+    expect($tool->json('result._meta')['mcp/www_authenticate'][0])->toContain('insufficient_scope');
+});
+
+test('refresh rotates grants and inactive, expired, revoked and wrong-audience access is denied', function () {
+    $admin = User::factory()->create();
+    $tokens = mcpExchange($this, mcpApprove($this, $admin))->assertOk()->json();
+    $newTokens = mcpRefresh($this, $tokens['refresh_token'])->assertOk()->json();
+    mcpRefresh($this, $tokens['refresh_token'])->assertBadRequest();
+    mcpRequest($this, 'tools/list', bearer: $tokens['access_token'])->assertUnauthorized();
+    mcpRequest($this, 'tools/list', bearer: 'invalid')->assertUnauthorized();
+    config(['app.url' => 'http://elsewhere.example']);
+    mcpRequest($this, 'tools/list', bearer: $newTokens['access_token'])->assertUnauthorized();
+    $this->app->forgetInstance(AuthorizationServer::class);
+    app('router')->getRoutes()->getByName('passport.token')->flushController();
+    $this->resource = 'http://elsewhere.example/mcp';
+    mcpRefresh($this, $newTokens['refresh_token'])->assertBadRequest();
+    config(['app.url' => 'http://localhost']);
+    $this->resource = 'http://localhost/mcp';
+    $this->app->forgetInstance(AuthorizationServer::class);
+    app('router')->getRoutes()->getByName('passport.token')->flushController();
+
+    $admin->forceFill(['is_active' => false])->save();
+    mcpRequest($this, 'tools/list', bearer: $newTokens['access_token'])->assertForbidden();
+    mcpRefresh($this, $newTokens['refresh_token'])->assertBadRequest();
+    $this->actingAs($admin, 'web')->get(mcpAuthorizationUrl($this))->assertForbidden();
+    $admin->forceFill(['is_active' => true])->save();
+
+    $this->artisan('mcp:revoke', ['admin' => $admin->id])->assertSuccessful();
+    mcpRequest($this, 'tools/list', bearer: $newTokens['access_token'])->assertUnauthorized();
+    mcpRefresh($this, $newTokens['refresh_token'])->assertBadRequest();
+
+    Passport::tokensExpireIn(new DateInterval('PT0S'));
+    $this->app->forgetInstance(AuthorizationServer::class);
+    app('router')->getRoutes()->getByName('passport.token')->flushController();
+    app('router')->getRoutes()->getByName('passport.authorizations.approve')->flushController();
+    $expired = mcpExchange($this, mcpApprove($this, $admin))->assertOk()->json('access_token');
+    mcpRequest($this, 'tools/list', bearer: $expired)->assertUnauthorized();
+});

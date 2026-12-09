@@ -1,0 +1,34 @@
+<?php
+
+namespace App\Mcp\Resources;
+
+use Illuminate\Support\Facades\Vite;
+use Laravel\Mcp\Request;
+use Laravel\Mcp\Response;
+use Laravel\Mcp\Server\AppResource;
+use Laravel\Mcp\Server\Attributes\Description;
+use Laravel\Mcp\Server\Attributes\Title;
+use Laravel\Mcp\Server\Ui\AppMeta;
+
+#[Title('Zaksys Mail Connect')]
+#[Description('Confirm the authenticated connection from inside the ChatGPT widget.')]
+class AdminSettingsApp extends AppResource
+{
+    public const URI = 'ui://zaksys/admin-settings.html';
+
+    protected string $uri = self::URI;
+
+    public function appMeta(): AppMeta
+    {
+        return AppMeta::make()->withoutDomain();
+    }
+
+    public function handle(Request $request): Response
+    {
+        return Response::view('mcp.admin-settings-app', [
+            'title' => $this->title(),
+            'styles' => Vite::content('resources/css/app.css'),
+            'script' => str_ireplace('</script', '<\\/script', Vite::content('resources/js/mcp-ui/main.tsx')),
+        ]);
+    }
+}

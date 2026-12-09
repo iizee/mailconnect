@@ -5,6 +5,9 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig({
+    build: {
+        assetsInlineLimit: (file) => file.endsWith('.woff2') ? true : undefined,
+    },
     plugins: [
         laravel({
             input: ['resources/css/app.css', 'resources/js/auth-submit.ts', 'resources/js/mcp-ui/main.tsx'],
