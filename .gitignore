@@ -5,6 +5,7 @@
 /public/fonts-manifest.dev.json
 /public/hot
 /public/storage
+# Includes the Passport key pair: storage/oauth-private.key and storage/oauth-public.key.
 /storage/*.key
 /storage/pail
 /resources/js/actions
