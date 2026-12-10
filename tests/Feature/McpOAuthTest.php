@@ -4,6 +4,9 @@ use App\Mcp\OAuth\ConnectorOAuth;
 use App\Mcp\OAuth\ResourceAccessToken;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request as HttpRequest;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Testing\TestResponse;
 use Laravel\Passport\Bridge\AccessTokenRepository;
 use Laravel\Passport\Bridge\ClientRepository as OAuthClientRepository;
@@ -156,13 +159,15 @@ test('OAuth grants identify the right administrator and authorize MCP tools and 
     mcpRequest($this, 'initialize', ['protocolVersion' => '2025-11-25', 'capabilities' => (object) [], 'clientInfo' => ['name' => 'Pest MCP client', 'version' => '1']], $token)
         ->assertOk()->assertJsonPath('result.serverInfo.name', 'Zaksys Mail Connect');
     mcpRequest($this, 'tools/list', bearer: $token)->assertOk()
-        ->assertJsonCount(2, 'result.tools')
+        ->assertJsonCount(9, 'result.tools')
         ->assertJsonPath('result.tools.0.securitySchemes.0.scopes', ['mcp:use'])
         ->assertJsonPath('result.tools.0._meta.securitySchemes.0.type', 'oauth2')
         ->assertJsonPath('result.tools.1._meta.ui.resourceUri', 'ui://zaksys/admin-settings.html');
     $profile = mcpRequest($this, 'tools/call', ['name' => 'get_admin_profile'], $token)->assertOk();
     expect($profile->json('result.structuredContent'))->toBe(['displayName' => $admin->name]);
     $profile->assertDontSee($admin->email)->assertDontSee($token);
+    Http::preventStrayRequests();
+    config(['services.mailcow.url' => null]);
     mcpRequest($this, 'tools/call', ['name' => 'open_admin_settings'], $token)->assertOk()
         ->assertJsonPath('result.structuredContent.displayName', $admin->name)
         ->assertJsonPath('result._meta.ui.resourceUri', 'ui://zaksys/admin-settings.html');
@@ -173,6 +178,113 @@ test('OAuth grants identify the right administrator and authorize MCP tools and 
     $otherToken = mcpExchange($this, mcpApprove($this, $otherAdmin))->assertOk()->json('access_token');
     mcpRequest($this, 'tools/call', ['name' => 'get_admin_profile'], $otherToken)
         ->assertJsonPath('result.structuredContent.displayName', $otherAdmin->name);
+});
+
+test('administrators refresh Mailcow and share audited local access settings through MCP', function () {
+    $admin = User::factory()->create();
+    $token = mcpExchange($this, mcpApprove($this, $admin))->assertOk()->json('access_token');
+    $otherAdmin = User::factory()->create();
+    $otherToken = mcpExchange($this, mcpApprove($this, $otherAdmin))->assertOk()->json('access_token');
+    config(['services.mailcow.url' => 'https://mail.example.test/api/v1', 'services.mailcow.key' => 'fixture-api-key']);
+    Mail::fake();
+    Http::preventStrayRequests();
+    Http::fake([
+        'https://mail.example.test/api/v1/get/domain/all' => Http::response([
+            ['domain_name' => 'Zulu.test', 'active' => 0],
+            ['domain_name' => 'Alpha.test', 'active_int' => '1', 'mboxes_in_domain' => '3'],
+        ]),
+        'https://mail.example.test/api/v1/get/mailbox/all' => Http::response([
+            ['username' => 'Zulu@Alpha.test', 'domain' => 'alpha.test', 'active' => '1', 'password' => 'fixture-secret', 'aliases' => ['alias@alpha.test']],
+            ['username' => 'Able@Alpha.test', 'domain' => 'alpha.test', 'active' => 1],
+            ['username' => 'able@alpha.test', 'domain' => 'alpha.test', 'active' => true],
+            ['username' => 'off@alpha.test', 'domain' => 'alpha.test', 'active' => 0],
+            ['username' => 'zz@zulu.test', 'domain' => 'zulu.test', 'active' => 1],
+        ]),
+    ]);
+    $call = fn (string $name, array $arguments = [], ?string $bearer = null) => mcpRequest(
+        $this, 'tools/call', ['name' => $name, 'arguments' => (object) $arguments], $bearer ?? $token,
+    )->assertOk();
+
+    mcpRequest($this, 'tools/call', ['name' => 'refresh_mailcow_inventory'])->assertUnauthorized();
+    $tools = mcpRequest($this, 'tools/list', bearer: $token)->assertOk()->json('result.tools');
+    $tools = array_column($tools, null, 'name');
+    expect($tools['list_mailboxes']['_meta']['ui']['visibility'])->toBe(['app'])
+        ->and($tools['list_mailboxes']['annotations']['readOnlyHint'])->toBeTrue()
+        ->and($tools['refresh_mailcow_inventory']['annotations']['readOnlyHint'])->toBeFalse()
+        ->and($tools['open_admin_settings']['annotations']['openWorldHint'])->toBeTrue()
+        ->and($tools['set_mailbox_access']['inputSchema']['properties']['enabled']['type'])->toBe('boolean');
+    Http::assertNothingSent();
+    $call('open_admin_settings')
+        ->assertJsonPath('result.structuredContent.inventory.status', 'fresh')
+        ->assertJsonPath('result.structuredContent.mailbox_count', 4)
+        ->assertDontSee('fixture-api-key')->assertDontSee('fixture-secret');
+    $domainList = $call('list_domains')->json('result.structuredContent.domains');
+    expect(array_column($domainList, 'name'))->toBe(['alpha.test', 'zulu.test']);
+    $domain = $domainList[0]['id'];
+    $call('set_domain_access', ['id' => $domainList[1]['id'], 'enabled' => true])
+        ->assertJsonPath('result.isError', true);
+    $mailboxes = $call('list_mailboxes', ['domain_id' => $domain])->json('result.structuredContent.mailboxes');
+    expect(array_column($mailboxes, 'email'))->toBe(['able@alpha.test', 'off@alpha.test', 'zulu@alpha.test'])
+        ->and(array_column($mailboxes, 'ai_enabled'))->toBe([false, false, false]);
+    [$able, $off, $zulu] = array_column($mailboxes, 'id');
+    $call('list_mailboxes', ['search' => 'ZuLU', 'limit' => 1])
+        ->assertJsonPath('result.structuredContent.mailboxes.0.id', $zulu);
+    $call('list_mailboxes', ['search' => '%'])
+        ->assertJsonPath('result.structuredContent.mailboxes', []);
+    $call('list_mailboxes', ['limit' => 1, 'page' => 2])
+        ->assertJsonPath('result.structuredContent.mailboxes.0.id', $off);
+    $call('list_mailboxes', ['limit' => 101])->assertJsonPath('result.isError', true);
+    $call('set_mailbox_access', ['id' => $able, 'enabled' => true])->assertJsonPath('result.isError', true);
+    $call('set_domain_access', ['id' => $domain, 'enabled' => '1'])->assertJsonPath('result.isError', true);
+    $call('set_domain_access', ['id' => $domain, 'enabled' => true])->assertJsonPath('result.structuredContent.domain.ai_enabled', true);
+    $call('set_mailbox_access', ['id' => $off, 'enabled' => true])->assertJsonPath('result.isError', true);
+    $call('set_mailbox_access', ['id' => 999, 'enabled' => true])->assertJsonPath('result.isError', true);
+    $call('set_mailbox_access', ['id' => $able, 'enabled' => true])->assertJsonPath('result.structuredContent.mailbox.effective_access', true);
+    $call('set_mailbox_access', ['id' => $zulu, 'enabled' => true]);
+    $call('set_domain_access', ['id' => $domain, 'enabled' => false], $otherToken);
+    $call('list_mailboxes', ['search' => 'ABLE'])
+        ->assertJsonPath('result.structuredContent.mailboxes.0.ai_enabled', true)
+        ->assertJsonPath('result.structuredContent.mailboxes.0.effective_access', false);
+    $call('set_domain_access', ['id' => $domain, 'enabled' => true], $otherToken);
+    $call('set_mailbox_access', ['id' => $zulu, 'enabled' => false], $otherToken);
+    $call('refresh_mailcow_inventory')->assertJsonPath('result.structuredContent.inventory.status', 'fresh');
+    expect(array_column($call('list_mailboxes')->json('result.structuredContent.mailboxes'), 'effective_access'))
+        ->toBe([true, false, false, false]);
+    $call('update_global_settings', ['notification_email' => 'invalid'])->assertJsonPath('result.isError', true);
+    $call('update_global_settings')->assertJsonPath('result.isError', true);
+    $call('update_global_settings', ['notification_email' => 'Ops@example.test'])
+        ->assertJsonPath('result.structuredContent.notification_email', 'Ops@example.test');
+    $call('get_global_settings', bearer: $otherToken)
+        ->assertJsonPath('result.structuredContent.notification_email', 'Ops@example.test');
+    $call('update_global_settings', ['notification_email' => null], $otherToken)
+        ->assertJsonPath('result.structuredContent.notification_email', null);
+    $this->assertDatabaseHas('access_audit_logs', ['actor_user_id' => $admin->id, 'action' => 'set_mailbox_access', 'target_id' => $able]);
+    $this->assertDatabaseHas('access_audit_logs', ['actor_user_id' => $otherAdmin->id, 'action' => 'set_domain_access', 'target_id' => $domain]);
+    $this->assertDatabaseHas('access_audit_logs', ['actor_user_id' => $otherAdmin->id, 'action' => 'update_global_settings', 'target_id' => 1]);
+    Mail::assertNothingOutgoing();
+    Http::assertSentCount(4);
+    foreach (Http::recorded() as [$request]) {
+        expect($request)->toBeInstanceOf(HttpRequest::class);
+        expect($request->method())->toBe('GET');
+        expect($request->hasHeader('X-API-Key', 'fixture-api-key'))->toBeTrue();
+    }
+});
+
+test('failed refresh tool calls expose stale status without upstream error details', function () {
+    $admin = User::factory()->create();
+    $token = mcpExchange($this, mcpApprove($this, $admin))->assertOk()->json('access_token');
+    config(['services.mailcow.url' => 'https://mail.example.test/api/v1', 'services.mailcow.key' => 'fixture-api-key']);
+    Http::preventStrayRequests();
+    Http::fake([
+        'https://mail.example.test/api/v1/get/domain/all' => Http::response([['type' => 'danger', 'msg' => 'fixture-api-key']]),
+    ]);
+
+    mcpRequest($this, 'tools/call', ['name' => 'refresh_mailcow_inventory'], $token)->assertOk()
+        ->assertJsonPath('result.isError', true)
+        ->assertJsonPath('result.structuredContent.inventory.status', 'stale')
+        ->assertJsonPath('result.structuredContent.inventory.last_synced_at', null)
+        ->assertDontSee('fixture-api-key');
+    Http::assertSentCount(1);
 });
 
 test('the authenticated UI resource contains the built React card and MCP bridge', function () {

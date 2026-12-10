@@ -1,14 +1,44 @@
 <?php
 
 use App\Models\User;
+use App\Services\MailcowInventory;
+use Illuminate\Console\Command;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
 use Laravel\Passport\Passport;
 
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
+
+Artisan::command('mailcow:sync {admin : Active application administrator email for audit attribution}', function (string $admin, MailcowInventory $inventory): int {
+    $actor = User::query()->where('email', trim($admin))->first();
+
+    if ($actor === null || Gate::forUser($actor)->denies('active-admin')) {
+        $this->error('Pass the email address of an active application administrator.');
+
+        return Command::FAILURE;
+    }
+
+    $result = $inventory->refresh($actor);
+    $status = $result['inventory'];
+
+    if ($status['error'] !== null) {
+        $this->error($status['error']);
+        if ($status['last_synced_at'] !== null) {
+            $this->line('Last successful sync: '.$status['last_synced_at']);
+        }
+
+        return Command::FAILURE;
+    }
+
+    $this->info("Mailcow sync complete. Domains: {$result['domain_count']}. Mailboxes: {$result['mailbox_count']}.");
+    $this->line('Last successful sync: '.$status['last_synced_at']);
+
+    return Command::SUCCESS;
+})->purpose('Fetch Mailcow domains and mailboxes into the application database');
 
 Artisan::command('mcp:revoke {admin : Administrator ID}', function (string $admin): int {
     $client = Passport::client()->newQuery()->find(config('mcp.client_id'));

@@ -25,8 +25,8 @@ An authorized operator can use the same protected CLI procedure with a different
 | Passport schema and signing keys | Passed locally. `php -d extension=sodium artisan migrate --no-interaction` applied the Passport authorization code, access token, refresh token, client, and device code migrations to development MySQL. `php -d extension=sodium artisan passport:keys --no-interaction` generated keys in ignored local storage. |
 | OAuth and MCP | Passed locally. `php -d extension=sodium artisan test --compact` passed 28 tests and 208 assertions. The MCP wire tests covered discovery, login and consent, S256 exchange, client and resource binding, scope challenges, refresh rotation, revocation, expiry, inactive accounts, independent administrator identities, tool calls, and the HTML resource. |
 | Embedded proof of concept | Passed locally. `npm run typecheck` and `npm run build` passed. Headless Chrome displayed the built React widget in a sandboxed iframe and verified the button's MCP tool round-trip against a simulated host. |
-| Manual deployment | Pending developer confirmation and the public HTTPS endpoint. |
-| Private ChatGPT Business connection | Pending. The target workspace must verify OAuth, widget rendering, and the authenticated button call before Phase 1.3. |
+| Manual deployment | Confirmed by the developer at `https://mailconnect.zaksys.com/mcp`. |
+| Private ChatGPT Business connection | Passed per developer confirmation. The target workspace verified the Phase 1.2 OAuth and embedded-widget checkpoint. |
 
 The connector uses Laravel MCP 1.3 and Passport 13.13. Set `APP_URL` to the canonical origin and use a provisioned Passport client ID in `MCP_OAUTH_CLIENT_ID`. Register the exact callback URI provided by ChatGPT for the private connection. Passport reads keys from local storage or from `PASSPORT_PRIVATE_KEY` and `PASSPORT_PUBLIC_KEY`. PHP needs OpenSSL and Sodium. Access tokens expire after 15 minutes. Rotating refresh tokens expire after 30 days. An authorized operator can revoke one administrator's grants with `php artisan mcp:revoke <admin-id> --no-interaction`.
 
