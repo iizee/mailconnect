@@ -5,6 +5,7 @@ namespace App\Mcp\Tools;
 use App\Exceptions\AccessSettingsException;
 use App\Mcp\OAuth\ConnectorOAuth;
 use App\Models\User;
+use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Support\Facades\Gate;
 use Laravel\Mcp\Request;
 use Laravel\Mcp\Response;
@@ -23,7 +24,11 @@ abstract class AdminTool extends Tool
 
     final public function handle(Request $request): Response|ResponseFactory
     {
-        $admin = $request->user('api');
+        return $this->handleForAdmin($request, $request->user('api'));
+    }
+
+    final public function handleForAdmin(Request $request, ?Authenticatable $admin): Response|ResponseFactory
+    {
         if (! $admin instanceof User || Gate::forUser($admin)->denies('active-admin')) {
             return Response::error('Active administrator access is required.');
         }

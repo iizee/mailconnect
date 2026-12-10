@@ -1,0 +1,437 @@
+﻿import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Inbox, RefreshCw, Search, Settings2, ShieldCheck } from 'lucide-react';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Switch } from '@/components/ui/switch';
+import logo from '../../../public/zaksys-mail-connect.svg?raw';
+import { ToolError, type CallTool, type Domain, type Inventory, type Mailbox } from './connection';
+
+const logoUrl = 'data:image/svg+xml,' + encodeURIComponent(logo);
+const limit = 100;
+const refreshStatus = 'Refreshing Mailcow inventory…';
+const syncTimeFormat = new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+});
+
+type InventoryView = { domains: Domain[]; mailboxes: Mailbox[]; status: Inventory; notice: string };
+type Feedback = { message: string; error?: boolean };
+
+const available = (record: Domain | Mailbox) => record.present_on_server && record.source_active;
+const sourceLabel = (record: Domain | Mailbox) => !record.present_on_server ? 'Removed' : record.source_active ? 'Available' : 'Inactive';
+
+async function readInventory(call: CallTool): Promise<InventoryView> {
+    const domains = new Map<number, Domain>();
+    const mailboxes = new Map<number, Mailbox>();
+    async function readDomains() {
+        let page: number | null = 1;
+        const first = await call('list_domains', { page, limit });
+        for (const domain of first.domains) domains.set(domain.id, domain);
+        page = first.next_page;
+        while (page !== null) {
+            const result = await call('list_domains', { page, limit });
+            for (const domain of result.domains) domains.set(domain.id, domain);
+            page = result.next_page;
+        }
+        return first;
+    }
+
+    async function readMailboxes() {
+        let page: number | null = 1;
+        while (page !== null) {
+            const result: { mailboxes: Mailbox[]; next_page: number | null } = await call('list_mailboxes', { page, limit });
+            for (const mailbox of result.mailboxes) mailboxes.set(mailbox.id, mailbox);
+            page = result.next_page;
+        }
+    }
+
+    const [first] = await Promise.all([readDomains(), readMailboxes()]);
+    return {
+        domains: Array.from(domains.values()).sort((a, b) => a.name.localeCompare(b.name)),
+        mailboxes: Array.from(mailboxes.values()).sort((a, b) => a.email.localeCompare(b.email)),
+        status: first.inventory,
+        notice: first.domain_access_notice,
+    };
+}
+
+function FeedbackMessage({ feedback }: { feedback: Feedback | null }) {
+    return feedback?.error ? (
+        <Alert variant="destructive" role="alert"><AlertDescription>{feedback.message}</AlertDescription></Alert>
+    ) : (
+        <p role="status" className="text-sm text-muted-foreground empty:hidden">{feedback?.message}</p>
+    );
+}
+
+export function AdminSettings({ call, openingName, connectionFailed }: {
+    call?: CallTool;
+    openingName?: string;
+    connectionFailed?: boolean;
+}) {
+    const [profileName, setProfileName] = useState<string>();
+    const [inventory, setInventory] = useState<InventoryView>();
+    const [email, setEmail] = useState('');
+    const [savedEmail, setSavedEmail] = useState('');
+    const [domainFilter, setDomainFilter] = useState('all');
+    const [search, setSearch] = useState('');
+    const [reload, setReload] = useState(0);
+    const [initialError, setInitialError] = useState<string>();
+    const [busy, setBusy] = useState('');
+    const [feedback, setFeedback] = useState<Feedback | null>(null);
+    const [emailFeedback, setEmailFeedback] = useState<Feedback | null>(null);
+    const [change, setChange] = useState<{ domain: Domain; enabled: boolean }>();
+    const domainSwitch = useRef<HTMLElement | null>(null);
+    const generalSettingsHeading = useRef<HTMLHeadingElement>(null);
+    const working = useRef(false);
+
+    useEffect(() => {
+        if (!call) return;
+        let current = true;
+        void Promise.all([readInventory(call), call('get_global_settings', {}), call('get_admin_profile', {})])
+            .then(([snapshot, settings, profile]) => {
+                if (!current) return;
+                setInventory(snapshot);
+                setEmail(settings.notification_email ?? '');
+                setSavedEmail(settings.notification_email ?? '');
+                setProfileName(profile.displayName);
+            })
+            .catch((error: ToolError) => {
+                if (current) setInitialError(error.message);
+            });
+        return () => { current = false; };
+    }, [call, reload]);
+
+    const name = profileName ?? openingName;
+    const searchTerm = search.trim().toLowerCase();
+    const byDomain = new Map<number, Mailbox[]>();
+    for (const mailbox of inventory?.mailboxes ?? []) {
+        const group = byDomain.get(mailbox.domain_id);
+        if (group) group.push(mailbox);
+        else byDomain.set(mailbox.domain_id, [mailbox]);
+    }
+    const selectedDomain = inventory?.domains.some((domain) => String(domain.id) === domainFilter) ? domainFilter : 'all';
+    const groups = inventory?.domains
+        .filter((domain) => selectedDomain === 'all' || String(domain.id) === selectedDomain)
+        .map((domain) => ({
+            domain,
+            mailboxes: (byDomain.get(domain.id) ?? []).filter((mailbox) => mailbox.email.toLowerCase().includes(searchTerm)),
+        }))
+        .filter((group) => !searchTerm || group.mailboxes.length > 0);
+    const canEnable = inventory?.status.status === 'fresh';
+
+    async function run(label: string, task: (tool: CallTool) => Promise<void>, show: typeof setFeedback = setFeedback) {
+        if (!call || working.current) return;
+        working.current = true;
+        setBusy(label);
+        show(null);
+        try {
+            await task(call);
+        } catch (error) {
+            show({ message: error instanceof Error ? error.message : 'The request failed. Reload settings before retrying.', error: true });
+        } finally {
+            working.current = false;
+            setBusy('');
+        }
+    }
+
+    async function recheck(tool: CallTool, success: string) {
+        try {
+            setInventory(await readInventory(tool));
+            setFeedback({ message: success });
+        } catch {
+            setFeedback({ message: success + ' Reload settings to see the current inventory.', error: true });
+        }
+    }
+
+    function refresh() {
+        void run(refreshStatus, async (tool) => {
+            try {
+                const result = await tool('refresh_mailcow_inventory', {});
+                setInventory((current) => current && { ...current, status: result.inventory });
+                await recheck(tool, 'Mailcow inventory refreshed.');
+            } catch (error) {
+                if (error instanceof ToolError && error.inventory) {
+                    const status = error.inventory;
+                    setInventory((current) => current && { ...current, status });
+                }
+                throw error;
+            }
+        });
+    }
+
+    function reloadSavedSettings() {
+        void run('Loading saved settings…', async (tool) => {
+            const [snapshot, settings] = await Promise.all([readInventory(tool), tool('get_global_settings', {})]);
+            const persistedEmail = settings.notification_email ?? '';
+            setInventory(snapshot);
+            setSavedEmail(persistedEmail);
+            setEmail(persistedEmail);
+            setEmailFeedback(null);
+            setFeedback({ message: 'Saved settings reloaded.' });
+        });
+    }
+
+    function saveDomain() {
+        if (!change) return;
+        const { domain, enabled } = change;
+        setChange(undefined);
+        void run('Saving domain approval…', async (tool) => {
+            const result = await tool('set_domain_access', { id: domain.id, enabled });
+            setInventory((current) => current && {
+                ...current,
+                domains: current.domains.map((item) => item.id === domain.id ? result.domain : item),
+                mailboxes: current.mailboxes.map((item) => item.domain_id === domain.id ? {
+                    ...item,
+                    effective_access: result.domain.ai_enabled && available(result.domain) && item.ai_enabled && available(item),
+                } : item),
+            });
+            await recheck(tool, 'Domain approval saved.');
+        });
+    }
+
+    function saveMailbox(mailbox: Mailbox, enabled: boolean) {
+        void run('Saving mailbox approval…', async (tool) => {
+            const result = await tool('set_mailbox_access', { id: mailbox.id, enabled });
+            setInventory((current) => current && {
+                ...current,
+                mailboxes: current.mailboxes.map((item) => item.id === mailbox.id ? result.mailbox : item),
+            });
+            await recheck(tool, 'Mailbox approval saved.');
+        });
+    }
+
+    function saveEmail(event: FormEvent<HTMLFormElement>) {
+        event.preventDefault();
+        void run('Saving notification email…', async (tool) => {
+            const settings = await tool('update_global_settings', { notification_email: email.trim() || null });
+            setEmail(settings.notification_email ?? '');
+            setSavedEmail(settings.notification_email ?? '');
+            setEmailFeedback({ message: settings.notification_email ? 'Notification email saved.' : 'Notification email cleared.' });
+        }, setEmailFeedback);
+    }
+
+    function goToGeneralSettings() {
+        const heading = generalSettingsHeading.current;
+        if (!heading) return;
+
+        const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        heading.focus({ preventScroll: true });
+        heading.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'start' });
+    }
+
+    const impact = change ? (byDomain.get(change.domain.id) ?? []).filter((mailbox) =>
+        change.enabled ? mailbox.ai_enabled && available(mailbox) : mailbox.effective_access,
+    ).length : 0;
+    const status = inventory?.status;
+    const refreshing = busy === refreshStatus;
+    const lastSynced = status?.last_synced_at;
+    const lastSyncedLabel = lastSynced && syncTimeFormat.formatToParts(new Date(lastSynced))
+        .map(({ type, value }) => type === 'dayPeriod' ? value.toUpperCase() : value)
+        .join('');
+    const statusText = status?.status === 'fresh' ? 'Last refresh succeeded' : status?.status === 'stale' ? 'Inventory stale' : 'Awaiting first sync';
+
+    return (
+        <main className="mx-auto grid max-w-4xl gap-4 p-3 sm:gap-5 sm:p-5">
+            <header className="grid gap-4 rounded-xl bg-linear-to-br from-brand-dark to-brand-teal px-4 py-5 text-white sm:px-6">
+                <div className="flex min-w-0 items-center gap-3">
+                    <img src={logoUrl} alt="" className="size-10 shrink-0 rounded-lg bg-white p-1.5" />
+                    <div className="min-w-0">
+                        <p className="text-sm font-medium text-brand-accent">Zaksys Mail Connect</p>
+                        <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">Administration settings</h1>
+                    </div>
+                </div>
+                {name && <p className="text-sm wrap-anywhere">Signed in as {name}</p>}
+                {status && (
+                    <div className="flex flex-wrap items-end justify-between gap-3 border-t border-white/20 pt-4">
+                        <div className="grid gap-1 text-sm">
+                            <p className="font-medium">Mailcow <span className="text-brand-accent">· {statusText}</span></p>
+                            <p className="text-white/80">{lastSynced ? <>Last successful sync <time dateTime={lastSynced}>{lastSyncedLabel}</time></> : 'No successful sync recorded.'}</p>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                            <Button type="button" variant="outline" onClick={goToGeneralSettings} className="border-white/40 bg-transparent text-white hover:bg-white/15 hover:text-white">
+                                <Settings2 aria-hidden="true" /> General settings
+                            </Button>
+                            <Button type="button" disabled={!!busy} aria-busy={refreshing} onClick={refresh} className="bg-brand-mint text-brand-dark hover:bg-brand-accent">
+                                <RefreshCw aria-hidden="true" className={refreshing ? 'motion-safe:animate-spin' : undefined} />
+                                {refreshing ? 'Refreshing…' : 'Refresh'}
+                            </Button>
+                        </div>
+                    </div>
+                )}
+            </header>
+
+            {!inventory && (
+                connectionFailed || initialError ? (
+                    <div className="grid justify-items-start gap-3">
+                        <FeedbackMessage feedback={{ error: true, message: initialError ?? 'Could not connect to ChatGPT. Reopen administration settings to try again.' }} />
+                        {call && <Button variant="outline" onClick={() => { setInitialError(undefined); setReload(reload + 1); }}>Retry loading</Button>}
+                    </div>
+                ) : (
+                    <div role="status" className="grid gap-3">
+                        <p className="text-sm text-muted-foreground">{call ? 'Loading administration settings…' : 'Connecting to ChatGPT…'}</p>
+                        <Skeleton className="h-28" />
+                    </div>
+                )
+            )}
+
+            {inventory && (
+                <>
+                    {status?.error && <Alert variant="destructive"><AlertDescription>{status.error} Showing the saved inventory. New approvals require a successful refresh.</AlertDescription></Alert>}
+                    <p role="status" className="text-sm text-muted-foreground empty:hidden">{busy}</p>
+                    <FeedbackMessage feedback={feedback} />
+                    {(feedback?.error || emailFeedback?.error) && (
+                        <Button variant="outline" className="w-fit" aria-disabled={!!busy} onClick={reloadSavedSettings}>Reload saved settings</Button>
+                    )}
+
+                    <dl className="grid grid-cols-3 gap-2 sm:gap-3">
+                        {[
+                            ['Domains', inventory.domains.filter((domain) => domain.present_on_server).length],
+                            ['Mailboxes', inventory.mailboxes.filter((mailbox) => mailbox.present_on_server).length],
+                            ['Effective approvals', inventory.mailboxes.filter((mailbox) => mailbox.effective_access).length],
+                        ].map(([label, count]) => (
+                            <div key={label} className="flex flex-col gap-1 rounded-lg border bg-card px-2.5 py-3 sm:px-4">
+                                <dt className="text-xs text-muted-foreground sm:text-sm">{label}</dt>
+                                <dd className="text-xl font-semibold tabular-nums">{count}</dd>
+                            </div>
+                        ))}
+                    </dl>
+
+                    <Card>
+                        <CardHeader>
+                            <CardTitle><h2 className="flex items-center gap-2 text-base"><Inbox className="size-4" aria-hidden="true" /> Mailbox access</h2></CardTitle>
+                            <CardDescription>{inventory.notice}</CardDescription>
+                        </CardHeader>
+                        <CardContent className="grid gap-4">
+                            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_auto] sm:items-end">
+                                <div className="grid gap-1.5">
+                                    <Label htmlFor="domain-filter">Domain</Label>
+                                    <Select value={selectedDomain} onValueChange={setDomainFilter}>
+                                        <SelectTrigger id="domain-filter" className="w-full"><SelectValue /></SelectTrigger>
+                                        <SelectContent position="popper">
+                                            <SelectItem value="all">All domains</SelectItem>
+                                            {inventory.domains.map((domain) => <SelectItem key={domain.id} value={String(domain.id)}>{domain.name}</SelectItem>)}
+                                        </SelectContent>
+                                    </Select>
+                                </div>
+                                <div className="grid gap-1.5">
+                                    <Label htmlFor="email-search">Search email addresses</Label>
+                                    <div className="relative">
+                                        <Search className="pointer-events-none absolute inset-y-0 left-2.5 my-auto size-4 text-muted-foreground" aria-hidden="true" />
+                                        <Input id="email-search" placeholder="Search by email" maxLength={254} value={search} onChange={(event) => setSearch(event.target.value)} className="pl-8" />
+                                    </div>
+                                </div>
+                                {(search || selectedDomain !== 'all') && <Button variant="outline" onClick={() => { setSearch(''); setDomainFilter('all'); document.getElementById('email-search')?.focus(); }}>Clear filters</Button>}
+                            </div>
+
+                            {groups?.length === 0 && <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">{inventory.domains.length ? 'No mailboxes match these filters.' : 'No domains in the saved inventory. Refresh to discover Mailcow domains.'}</p>}
+                            {groups?.map(({ domain, mailboxes }) => (
+                                <section key={domain.id} aria-labelledby={'domain-' + domain.id} className="min-w-0 overflow-hidden rounded-lg border">
+                                    <div className="flex flex-wrap items-center justify-between gap-3 bg-muted/60 px-3 py-3 sm:px-4">
+                                        <div className="min-w-0">
+                                            <h3 id={'domain-' + domain.id} className="font-semibold wrap-anywhere">{domain.name}</h3>
+                                            <p className="text-xs text-muted-foreground">{sourceLabel(domain)} · {mailboxes.length} {mailboxes.length === 1 ? 'mailbox' : 'mailboxes'}</p>
+                                        </div>
+                                        <Label className="gap-2 whitespace-nowrap font-normal">
+                                            Domain approval
+                                            <Switch
+                                                aria-label={'Approve domain ' + domain.name}
+                                                checked={domain.ai_enabled}
+                                                aria-disabled={!!busy}
+                                                disabled={!domain.ai_enabled && (!available(domain) || !canEnable)}
+                                                onCheckedChange={(enabled) => {
+                                                    if (working.current) return;
+                                                    domainSwitch.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+                                                    setChange({ domain, enabled });
+                                                }}
+                                            />
+                                        </Label>
+                                    </div>
+                                    {mailboxes.length === 0 ? <p className="border-t px-3 py-3 text-sm text-muted-foreground">No mailboxes in this domain.</p> : (
+                                        <ul className="divide-y border-t">
+                                            {mailboxes.map((mailbox) => (
+                                                <li key={mailbox.id} className="flex flex-wrap items-center justify-between gap-3 px-3 py-3 sm:px-4">
+                                                    <div className="min-w-0">
+                                                        <p className="text-sm font-medium wrap-anywhere">{mailbox.email}</p>
+                                                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                                                            <span>{sourceLabel(mailbox)}</span>
+                                                            <Badge variant="outline" className={mailbox.effective_access ? 'border-brand-mint bg-brand-accent/20 text-foreground' : ''}>
+                                                                {mailbox.effective_access ? 'Access enabled' : mailbox.ai_enabled ? 'Approval retained · access blocked' : 'Access off'}
+                                                            </Badge>
+                                                        </div>
+                                                    </div>
+                                                    <Label className="gap-2 whitespace-nowrap font-normal">
+                                                        Individual approval
+                                                        <Switch
+                                                            aria-label={'Approve mailbox ' + mailbox.email}
+                                                            checked={mailbox.ai_enabled}
+                                                            aria-disabled={!!busy}
+                                                            disabled={!mailbox.ai_enabled && (!canEnable || !available(mailbox) || !available(domain) || !domain.ai_enabled)}
+                                                            onCheckedChange={(enabled) => saveMailbox(mailbox, enabled)}
+                                                        />
+                                                    </Label>
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    )}
+                                </section>
+                            ))}
+                        </CardContent>
+                    </Card>
+
+                    <Card>
+                        <CardHeader>
+                            <CardTitle>
+                                <h2 ref={generalSettingsHeading} tabIndex={-1} className="flex scroll-mt-4 items-center gap-2 rounded-sm text-base focus-visible:outline-2 focus-visible:outline-offset-2">
+                                    <Settings2 className="size-4" aria-hidden="true" /> General settings
+                                </h2>
+                            </CardTitle>
+                            <CardDescription id="notification-help">This address applies to all mailboxes. It is stored for future notifications. Leave it blank to clear the setting.</CardDescription>
+                        </CardHeader>
+                        <CardContent>
+                            <form className="grid gap-3" onSubmit={saveEmail}>
+                                <div className="grid gap-1.5">
+                                    <Label htmlFor="notification-email">Notification email</Label>
+                                    <Input id="notification-email" type="email" aria-describedby="notification-help" maxLength={254} autoComplete="off" placeholder="alerts@example.com" value={email} readOnly={!!busy} onChange={(event) => { setEmail(event.target.value); setEmailFeedback(null); }} />
+                                </div>
+                                <Button type="submit" aria-disabled={!!busy} disabled={email.trim() === savedEmail} className="w-fit">Save notification email</Button>
+                                <FeedbackMessage feedback={emailFeedback} />
+                            </form>
+                        </CardContent>
+                    </Card>
+                </>
+            )}
+
+            <Dialog open={!!change} onOpenChange={(open) => { if (!open) setChange(undefined); }}>
+                {change && (
+                    <DialogContent onCloseAutoFocus={(event) => { event.preventDefault(); domainSwitch.current?.focus(); }}>
+                        <DialogHeader>
+                            <ShieldCheck className="size-5 text-muted-foreground" aria-hidden="true" />
+                            <DialogTitle className="wrap-anywhere">{change.enabled ? 'Enable ' : 'Disable '}{change.domain.name}?</DialogTitle>
+                            <DialogDescription>
+                                {change.enabled
+                                    ? 'Based on the current inventory, access will resume for ' + impact + ' previously approved, available mailbox' + (impact === 1 ? '.' : 'es.')
+                                    : 'Based on the current inventory, this will block access for ' + impact + ' currently approved mailbox' + (impact === 1 ? '.' : 'es.') + ' Individual approvals will be retained.'}
+                            </DialogDescription>
+                        </DialogHeader>
+                        <DialogFooter>
+                            <DialogClose asChild><Button variant="outline">Cancel</Button></DialogClose>
+                            <Button type="button" onClick={saveDomain}>{change.enabled ? 'Enable domain' : 'Disable domain'}</Button>
+                        </DialogFooter>
+                    </DialogContent>
+                )}
+            </Dialog>
+        </main>
+    );
+}
+

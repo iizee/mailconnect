@@ -3,7 +3,8 @@
     "private": true,
     "type": "module",
     "scripts": {
-        "build": "vite build",
+        "build": "vite build && npm run build:mcp",
+        "build:mcp": "vite build --mode mcp",
         "dev": "vite",
         "typecheck": "tsc --noEmit",
         "test": "php artisan test"

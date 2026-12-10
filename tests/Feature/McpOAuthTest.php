@@ -287,7 +287,7 @@ test('failed refresh tool calls expose stale status without upstream error detai
     Http::assertSentCount(1);
 });
 
-test('the authenticated UI resource contains the built React card and MCP bridge', function () {
+test('the authenticated UI resource contains the built administration app and MCP bridge', function () {
     $admin = User::factory()->create();
     $token = mcpExchange($this, mcpApprove($this, $admin))->assertOk()->json('access_token');
 
@@ -298,9 +298,9 @@ test('the authenticated UI resource contains the built React card and MCP bridge
         ->assertJsonPath('result.contents.0.mimeType', 'text/html;profile=mcp-app');
 
     expect($resource->json('result.contents.0.text'))
-        ->toContain('data-mcp-app', 'Check connection', 'get_admin_profile', 'ui/initialize', 'ui/notifications/tool-result')
-        ->not->toContain($token, $admin->name, 'vite/client', '<script src=');
-})->skip(fn (): bool => ! is_file(public_path('build/manifest.json')), 'Build the frontend to verify the production MCP resource.');
+        ->toContain('data-mcp-app', 'Mailbox access', 'update_global_settings', 'ui/initialize', 'ui/notifications/tool-result', 'data:image/svg+xml')
+        ->not->toContain($token, $admin->name, 'vite/client', '<script src=', 'data-csrf-token', 'MAILCOW_API_KEY');
+})->skip(fn (): bool => ! is_file(public_path('build-mcp/manifest.json')), 'Build the frontend to verify the production MCP resource.');
 
 test('a token missing the MCP scope gets the appropriate transport or tool challenge', function () {
     $admin = User::factory()->create();

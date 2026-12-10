@@ -1,7 +1,11 @@
 <?php
 
+use App\Models\AppSetting;
+use App\Models\Domain;
+use App\Models\Mailbox;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 
 uses(RefreshDatabase::class);
 
@@ -121,4 +125,73 @@ test('public registration, an admin portal and a public preview are unavailable'
     }
 
     $this->post('/register')->assertNotFound();
+    $this->actingAs(User::factory()->create())
+        ->postJson('/ui-preview/tools/list_domains')->assertNotFound();
+});
+
+test('preview tools require an active local session and CSRF protection', function () {
+    $this->app->detectEnvironment(fn (): string => 'local');
+    $admin = User::factory()->create();
+    $endpoint = '/ui-preview/tools/get_global_settings';
+    $this->withSession(['_token' => 'fixture-csrf']);
+
+    $this->postJson($endpoint)->assertStatus(419);
+    $headers = ['X-CSRF-TOKEN' => 'fixture-csrf'];
+    $this->postJson($endpoint, [], $headers)->assertUnauthorized();
+    $this->actingAs($admin)->postJson($endpoint, [], $headers)->assertOk()
+        ->assertHeader('Cache-Control', 'no-store, private')
+        ->assertJsonPath('structuredContent.notification_email', null);
+    $admin->forceFill(['is_active' => false])->save();
+    $this->postJson($endpoint, [], $headers)->assertForbidden();
+});
+
+test('local administrators share validated settings and each preview action uses the session actor', function () {
+    $this->app->detectEnvironment(fn (): string => 'local');
+    $first = User::factory()->create();
+    $second = User::factory()->create();
+    $domain = Domain::factory()->create();
+    $mailbox = Mailbox::factory()->for($domain)->create();
+    AppSetting::shared()->forceFill(['inventory_synced_at' => now()])->save();
+    $call = fn (string $name, array $arguments = []) => $this->postJson(
+        '/ui-preview/tools/'.$name, $arguments, ['X-CSRF-TOKEN' => session()->token()],
+    );
+    $this->actingAs($first)->withSession(['_token' => 'first-session']);
+
+    $call('open_admin_settings')->assertNotFound();
+    $call('set_domain_access', ['id' => $domain->id, 'enabled' => 'true'])->assertUnprocessable();
+    $call('set_domain_access', ['id' => $domain->id, 'enabled' => true])->assertOk();
+    $call('update_global_settings', ['notification_email' => 'fixture@example.test'])->assertOk();
+
+    $this->actingAs($second)->withSession(['_token' => 'second-session']);
+    $call('get_global_settings')->assertJsonPath('structuredContent.notification_email', 'fixture@example.test');
+    $call('set_mailbox_access', ['id' => $mailbox->id, 'enabled' => true, 'actor_user_id' => $first->id])
+        ->assertJsonPath('structuredContent.mailbox.effective_access', true);
+    $call('update_global_settings', ['notification_email' => 'invalid'])->assertUnprocessable();
+    $call('list_mailboxes')->assertJsonPath('structuredContent.mailboxes.0.effective_access', true);
+    $call('update_global_settings', ['notification_email' => null])->assertJsonPath('structuredContent.notification_email', null);
+
+    $this->assertDatabaseHas('access_audit_logs', ['actor_user_id' => $first->id, 'action' => 'set_domain_access']);
+    $this->assertDatabaseHas('access_audit_logs', ['actor_user_id' => $second->id, 'action' => 'set_mailbox_access']);
+    $this->assertDatabaseHas('access_audit_logs', ['actor_user_id' => $second->id, 'action' => 'update_global_settings']);
+});
+
+test('preview refresh reports an outage and preserves the last successful inventory', function () {
+    $this->app->detectEnvironment(fn (): string => 'local');
+    $this->actingAs(User::factory()->create())->withSession(['_token' => 'fixture-csrf']);
+    config(['services.mailcow.url' => 'https://mail.example.test/api/v1', 'services.mailcow.key' => 'fixture-api-key']);
+    Http::preventStrayRequests();
+    Http::fake([
+        'https://mail.example.test/api/v1/get/domain/all' => Http::sequence()
+            ->push([['domain_name' => 'fixture.example.test', 'active' => 1]])
+            ->push('fixture-api-key', 401),
+        'https://mail.example.test/api/v1/get/mailbox/all' => Http::response([]),
+    ]);
+    $headers = ['X-CSRF-TOKEN' => 'fixture-csrf'];
+    $this->postJson('/ui-preview/tools/refresh_mailcow_inventory', [], $headers)
+        ->assertJsonPath('structuredContent.inventory.status', 'fresh');
+    $this->postJson('/ui-preview/tools/refresh_mailcow_inventory', [], $headers)
+        ->assertJsonPath('isError', true)->assertJsonPath('structuredContent.inventory.status', 'stale')
+        ->assertDontSee('fixture-api-key');
+    $this->postJson('/ui-preview/tools/list_domains', [], $headers)
+        ->assertJsonPath('structuredContent.domains.0.name', 'fixture.example.test');
 });

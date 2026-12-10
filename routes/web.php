@@ -1,10 +1,7 @@
 <?php
 
+use App\Http\Controllers\AdminPreviewController;
 use App\Http\Controllers\AuthenticatedSessionController;
-use Illuminate\Http\RedirectResponse;
-use Illuminate\Http\Request;
-use Illuminate\Http\Response;
-use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware('guest')->group(function (): void {
@@ -19,14 +16,5 @@ Route::middleware('auth')->group(function (): void {
     Route::post('/logout', [AuthenticatedSessionController::class, 'destroy'])->name('logout');
 });
 
-Route::get('/ui-preview', function (Request $request): Response|RedirectResponse {
-    abort_unless(app()->isLocal(), 404);
-
-    if ($request->user() === null) {
-        return redirect()->guest(route('login'));
-    }
-
-    Gate::authorize('active-admin');
-
-    return response()->view('auth.ui-preview')->header('Cache-Control', 'no-store');
-})->name('ui.preview');
+Route::get('/ui-preview', [AdminPreviewController::class, 'show'])->name('ui.preview');
+Route::post('/ui-preview/tools/{tool}', [AdminPreviewController::class, 'call'])->name('ui.preview.tool');

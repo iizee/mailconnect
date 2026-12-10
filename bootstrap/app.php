@@ -13,7 +13,9 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
-        //
+        $isPreviewTool = fn (Request $request): bool => $request->is('ui-preview/tools/*');
+        $middleware->trimStrings(except: [$isPreviewTool]);
+        $middleware->convertEmptyStringsToNull(except: [$isPreviewTool]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         $exceptions->dontReport([OAuthServerException::class]);

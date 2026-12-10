@@ -3,10 +3,17 @@
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
 
-@custom-variant dark (&:is(.dark *));
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
 @source '../../vendor/laravel/framework/src/Illuminate/Pagination/resources/views/*.blade.php';
 @source '../../storage/framework/views/*.php';
+
+@theme {
+    --color-brand-teal: #123E49;
+    --color-brand-dark: #09252D;
+    --color-brand-mint: #2BD5B0;
+    --color-brand-accent: #91F7D0;
+}
 
 @theme inline {
     --font-heading: var(--font-sans);
@@ -86,7 +93,8 @@
     --sidebar-ring: oklch(0.708 0 0);
 }
 
-.dark {
+.dark,
+:root[data-theme="dark"] {
     --background: oklch(0.145 0 0);
     --foreground: oklch(0.985 0 0);
     --card: oklch(0.205 0 0);
