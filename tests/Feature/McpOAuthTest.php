@@ -161,12 +161,13 @@ test('OAuth grants identify the right administrator and authorize MCP tools and 
     mcpRequest($this, 'initialize', ['protocolVersion' => '2025-11-25', 'capabilities' => (object) [], 'clientInfo' => ['name' => 'Pest MCP client', 'version' => '1']])
         ->assertUnauthorized()->assertHeader('WWW-Authenticate', 'Bearer resource_metadata="http://localhost/.well-known/oauth-protected-resource/mcp", scope="mcp:use"');
     mcpRequest($this, 'initialize', ['protocolVersion' => '2025-11-25', 'capabilities' => (object) [], 'clientInfo' => ['name' => 'Pest MCP client', 'version' => '1']], $token)
-        ->assertOk()->assertJsonPath('result.serverInfo.name', 'Zaksys Mail Connect');
+        ->assertOk()->assertJsonPath('result.serverInfo.name', 'Zaksys Mail Connect')
+        ->assertJsonPath('result.serverInfo.version', '0.2.1');
     mcpRequest($this, 'tools/list', bearer: $token)->assertOk()
         ->assertJsonCount(9, 'result.tools')
         ->assertJsonPath('result.tools.0.securitySchemes.0.scopes', ['mcp:use'])
         ->assertJsonPath('result.tools.0._meta.securitySchemes.0.type', 'oauth2')
-        ->assertJsonPath('result.tools.1._meta.ui.resourceUri', 'ui://zaksys/admin-settings.html');
+        ->assertJsonPath('result.tools.1._meta.ui.resourceUri', 'ui://zaksys/admin-settings-v2.html');
     $profile = mcpRequest($this, 'tools/call', ['name' => 'get_admin_profile'], $token)->assertOk();
     expect($profile->json('result.structuredContent'))->toBe(['displayName' => $admin->name]);
     $profile->assertDontSee($admin->email)->assertDontSee($token);
@@ -174,10 +175,10 @@ test('OAuth grants identify the right administrator and authorize MCP tools and 
     config(['services.mailcow.url' => null]);
     mcpRequest($this, 'tools/call', ['name' => 'open_admin_settings'], $token)->assertOk()
         ->assertJsonPath('result.structuredContent.displayName', $admin->name)
-        ->assertJsonPath('result._meta.ui.resourceUri', 'ui://zaksys/admin-settings.html');
+        ->assertJsonPath('result._meta.ui.resourceUri', 'ui://zaksys/admin-settings-v2.html');
     mcpRequest($this, 'resources/list', bearer: $token)->assertOk()
-        ->assertJsonPath('result.resources.0.uri', 'ui://zaksys/admin-settings.html');
-    mcpRequest($this, 'resources/read', ['uri' => 'ui://zaksys/admin-settings.html'])->assertUnauthorized();
+        ->assertJsonPath('result.resources.0.uri', 'ui://zaksys/admin-settings-v2.html');
+    mcpRequest($this, 'resources/read', ['uri' => 'ui://zaksys/admin-settings-v2.html'])->assertUnauthorized();
     $otherAdmin = User::factory()->create();
     $otherToken = mcpExchange($this, mcpApprove($this, $otherAdmin))->assertOk()->json('access_token');
     mcpRequest($this, 'tools/call', ['name' => 'get_admin_profile'], $otherToken)
@@ -227,6 +228,10 @@ test('administrators refresh Mailcow and share audited local access settings thr
     $domainList = $call('list_domains')->json('result.structuredContent.domains');
     expect(array_column($domainList, 'name'))->toBe(['alpha.test', 'zulu.test']);
     $domain = $domainList[0]['id'];
+    $call('set_domain_access', ['id' => $domain, 'enabled' => true])
+        ->assertJsonPath('result.isError', true)
+        ->assertSee('Reopen administration settings to load the current version');
+    expect(Domain::query()->findOrFail($domain)->ai_enabled)->toBeFalse();
     $domainChange = fn (int $id, bool $enabled): array => [
         'id' => $id, 'enabled' => $enabled, 'revision' => Domain::query()->findOrFail($id)->access_revision,
     ];
@@ -309,8 +314,8 @@ test('the authenticated UI resource contains the built administration app and MC
 
     $this->withVite();
 
-    $resource = mcpRequest($this, 'resources/read', ['uri' => 'ui://zaksys/admin-settings.html'], $token)->assertOk()
-        ->assertJsonPath('result.contents.0.uri', 'ui://zaksys/admin-settings.html')
+    $resource = mcpRequest($this, 'resources/read', ['uri' => 'ui://zaksys/admin-settings-v2.html'], $token)->assertOk()
+        ->assertJsonPath('result.contents.0.uri', 'ui://zaksys/admin-settings-v2.html')
         ->assertJsonPath('result.contents.0.mimeType', 'text/html;profile=mcp-app');
 
     expect($resource->json('result.contents.0.text'))
@@ -327,7 +332,7 @@ test('a token missing the MCP scope gets the appropriate transport or tool chall
     $token->setPrivateKey(new CryptKey(config('passport.private_key'), null, false));
     app(AccessTokenRepository::class)->persistNewAccessToken($token);
 
-    mcpRequest($this, 'resources/read', ['uri' => 'ui://zaksys/admin-settings.html'], $token->toString())
+    mcpRequest($this, 'resources/read', ['uri' => 'ui://zaksys/admin-settings-v2.html'], $token->toString())
         ->assertForbidden()->assertHeader('WWW-Authenticate', ConnectorOAuth::challenge().', error="insufficient_scope", error_description="Authorize MCP access to continue"');
     $tool = mcpRequest($this, 'tools/call', ['name' => 'get_admin_profile'], $token->toString())->assertOk()
         ->assertJsonPath('result.isError', true)->assertJsonMissingPath('result.structuredContent');

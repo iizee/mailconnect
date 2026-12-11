@@ -14,7 +14,7 @@ use Laravel\Mcp\Server\Ui\AppMeta;
 #[Description('Manage mailbox approvals and shared settings inside ChatGPT.')]
 class AdminSettingsApp extends AppResource
 {
-    public const URI = 'ui://zaksys/admin-settings.html';
+    public const URI = 'ui://zaksys/admin-settings-v2.html';
 
     protected string $uri = self::URI;
 

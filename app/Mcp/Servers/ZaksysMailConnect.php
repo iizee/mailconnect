@@ -18,7 +18,7 @@ use Laravel\Mcp\Server\Attributes\Name;
 use Laravel\Mcp\Server\Attributes\Version;
 
 #[Name('Zaksys Mail Connect')]
-#[Version('0.1.3')]
+#[Version('0.2.1')]
 #[Instructions('Use open_admin_settings to open administration settings and request current inventory.')]
 class ZaksysMailConnect extends Server
 {

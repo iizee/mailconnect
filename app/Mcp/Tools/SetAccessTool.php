@@ -27,6 +27,8 @@ abstract class SetAccessTool extends AdminTool
             'id' => ['required', 'integer:strict', 'min:1'],
             'enabled' => ['required', 'boolean:strict'],
             ...$this->accessRules(),
+        ], [
+            'revision.required' => 'Reopen administration settings to load the current version before changing access.',
         ]);
 
         return Response::structured($this->update($admin, $arguments));
