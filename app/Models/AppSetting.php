@@ -20,6 +20,11 @@ class AppSetting extends Model
         return self::query()->when($lockForUpdate, fn ($query) => $query->lockForUpdate())->findOrFail(self::GLOBAL_ID);
     }
 
+    public function hasUsableInventory(): bool
+    {
+        return $this->inventory_synced_at !== null && $this->inventory_error === null;
+    }
+
     /** @return array{status: string, last_synced_at: ?string, error: ?string} */
     public function inventoryStatus(): array
     {

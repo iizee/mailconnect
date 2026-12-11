@@ -26,11 +26,15 @@ abstract class SetAccessTool extends AdminTool
         $arguments = $request->validate([
             'id' => ['required', 'integer:strict', 'min:1'],
             'enabled' => ['required', 'boolean:strict'],
+            ...$this->accessRules(),
         ]);
 
-        return Response::structured($this->update($admin, $arguments['id'], $arguments['enabled']));
+        return Response::structured($this->update($admin, $arguments));
     }
 
+    /** @return array<string, list<string>> */
+    abstract protected function accessRules(): array;
+
     /** @return array<string, mixed> */
-    abstract protected function update(User $admin, int $id, bool $enabled): array;
+    abstract protected function update(User $admin, array $arguments): array;
 }

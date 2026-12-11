@@ -2,8 +2,10 @@
 
 namespace App\Services;
 
+use App\Exceptions\MailcowCredentialException;
 use App\Exceptions\MailcowDiscoveryException;
 use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\RequestException;
 use Illuminate\Support\Facades\Http;
 use JsonException;
@@ -13,6 +15,10 @@ use Throwable;
 
 class MailcowService
 {
+    private const array PROTOCOL_FLAGS = [
+        'imap_access', 'smtp_access', 'dav_access', 'eas_access', 'pop3_access', 'sieve_access',
+    ];
+
     /**
      * @return array{
      *     domains: array<string, bool>,
@@ -20,6 +26,14 @@ class MailcowService
      * }
      */
     public function snapshot(): array
+    {
+        [$base, $key] = $this->configuration();
+
+        return $this->inventory($base, $key);
+    }
+
+    /** @return array{string, string} */
+    private function configuration(): array
     {
         $url = config('services.mailcow.url');
         $key = config('services.mailcow.key');
@@ -33,6 +47,12 @@ class MailcowService
             throw new MailcowDiscoveryException('Configure the HTTPS Mailcow API URL and server-side API key before refreshing.');
         }
 
+        return [$base, $key];
+    }
+
+    /** @return array{domains: array<string, bool>, mailboxes: array<string, array{domain: string, active: bool, created: ?string}>} */
+    private function inventory(string $base, #[SensitiveParameter] string $key): array
+    {
         $domains = [];
         $expectedCounts = [];
         foreach ($this->getRows($base.'/get/domain/all', $key) as $row) {
@@ -89,16 +109,161 @@ class MailcowService
         return ['domains' => $domains, 'mailboxes' => $mailboxes];
     }
 
+    public function verifySource(string $mailbox, string $domain, ?string $created): string
+    {
+        $domainRow = $this->credentialRequest('get/domain/'.rawurlencode($domain));
+        $mailboxRow = $this->credentialRequest('get/mailbox/'.rawurlencode($mailbox));
+        try {
+            if (! $domainRow instanceof stdClass || ($domainRow->domain_name ?? null) !== $domain
+                || ! $this->active($domainRow) || ! $mailboxRow instanceof stdClass
+                || ($mailboxRow->username ?? null) !== $mailbox || ($mailboxRow->domain ?? null) !== $domain
+                || ! $this->active($mailboxRow) || ($created !== null && ($mailboxRow->created ?? null) !== $created)) {
+                throw MailcowDiscoveryException::incomplete();
+            }
+        } catch (MailcowDiscoveryException) {
+            throw new MailcowCredentialException('The mailbox or domain is inactive, missing, or changed in Mailcow. Refresh the inventory.', true);
+        }
+
+        return parse_url($this->configuration()[0], PHP_URL_HOST);
+    }
+
+    /** @return array{id: int, imap_only: bool}|null */
+    public function findAppPassword(
+        string $mailbox,
+        string $marker,
+        ?int $knownId,
+        #[SensitiveParameter] ?string $password,
+    ): ?array {
+        $rows = $this->credentialRequest('get/app-passwd/all/'.rawurlencode($mailbox));
+        if ($rows instanceof stdClass && get_object_vars($rows) === []) {
+            return null;
+        }
+        if (! is_array($rows)) {
+            throw new MailcowCredentialException('Mailcow returned an invalid app-password lookup response.');
+        }
+
+        $found = null;
+        foreach ($rows as $row) {
+            $id = $row instanceof stdClass ? filter_var($row->id ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : false;
+            if ($id === false || ($row->mailbox ?? null) !== $mailbox || ! is_string($row->name ?? null)) {
+                throw new MailcowCredentialException('Mailcow returned an invalid app-password record.');
+            }
+            if ($row->name !== $marker && $knownId !== $id) {
+                continue;
+            }
+            if ($found !== null || $row->name !== $marker
+                || ($knownId !== null ? $id !== $knownId : ! $this->matchesPassword($row, $password))) {
+                throw new MailcowCredentialException('Mailcow app-password ownership could not be confirmed. Review the record in Mailcow.');
+            }
+
+            $imapOnly = in_array($row->active ?? null, [1, '1', true], true);
+            foreach (self::PROTOCOL_FLAGS as $flag) {
+                $expected = $flag === 'imap_access';
+                $imapOnly = $imapOnly && in_array($row->{$flag} ?? null, [(int) $expected, (string) (int) $expected, $expected], true);
+            }
+            $found = ['id' => $id, 'imap_only' => $imapOnly];
+        }
+
+        return $found;
+    }
+
+    private function matchesPassword(#[SensitiveParameter] stdClass $row, #[SensitiveParameter] ?string $password): bool
+    {
+        $hash = $row->password ?? null;
+
+        return $password !== null && is_string($hash)
+            && password_verify($password, preg_replace('/^\{[A-Z0-9-]+\}/i', '', $hash));
+    }
+
+    public function createImapAppPassword(string $mailbox, string $marker, #[SensitiveParameter] string $password): void
+    {
+        $this->checkWrite($this->credentialRequest('add/app-passwd', [
+            'username' => $mailbox,
+            'app_name' => $marker,
+            'app_passwd' => $password,
+            'app_passwd2' => $password,
+            'protocols' => ['imap_access'],
+            'active' => '1',
+        ]), 'app_passwd_added');
+    }
+
+    public function deleteAppPassword(int $id): void
+    {
+        $this->checkWrite($this->credentialRequest('delete/app-passwd', [$id]), 'app_passwd_removed', $id);
+    }
+
+    private function checkWrite(#[SensitiveParameter] mixed $payload, string $expected, ?int $id = null): void
+    {
+        $rows = is_array($payload) ? $payload : [$payload];
+        if (count($rows) === 1 && $rows[0] instanceof stdClass) {
+            $message = $rows[0]->msg ?? null;
+            $code = is_array($message) ? ($message[0] ?? null) : $message;
+            $type = $rows[0]->type ?? null;
+            if ($type === 'success' && $code === $expected
+                && ($id === null || (is_array($message) && in_array($message[1] ?? null, [$id, (string) $id], true)))) {
+                return;
+            }
+
+            if (in_array($type, ['danger', 'error'], true)) {
+                if ($code === 'access_denied') {
+                    throw new MailcowCredentialException('Mailcow denied the credential operation. Check the API key and app-password permissions.', true);
+                }
+                if (in_array($code, ['password_complexity', 'password_mismatch', 'app_name_empty'], true)) {
+                    throw new MailcowCredentialException('Mailcow rejected the app password under its password policy.', true);
+                }
+            }
+        }
+
+        throw new MailcowCredentialException('Mailcow did not confirm the credential operation. Retry to check its status.');
+    }
+
+    private function credentialRequest(string $path, #[SensitiveParameter] ?array $payload = null): mixed
+    {
+        try {
+            [$base, $key] = $this->configuration();
+        } catch (MailcowDiscoveryException) {
+            throw new MailcowCredentialException('Configure the HTTPS Mailcow API and server-side API key.', true);
+        }
+
+        try {
+            $request = $this->client($key);
+            $response = $payload === null ? $request->get($base.'/'.$path) : $request->post($base.'/'.$path, $payload);
+        } catch (ConnectionException) {
+            throw new MailcowCredentialException('Mailcow could not be reached or timed out. Retry to check its status.');
+        }
+
+        if (! $response->ok()) {
+            throw match ($response->status()) {
+                401, 403 => new MailcowCredentialException('Mailcow denied credential access. Check the API key and allowed IP.', true),
+                404, 405 => new MailcowCredentialException('This Mailcow instance does not support the required credential endpoint.', true),
+                default => new MailcowCredentialException('The Mailcow credential request failed. Retry to check its status.'),
+            };
+        }
+        if ($response->header('Content-Range') !== '' || $response->header('Link') !== '') {
+            throw new MailcowCredentialException('Mailcow returned an incomplete credential response.');
+        }
+        try {
+            return json_decode($response->body(), flags: JSON_THROW_ON_ERROR);
+        } catch (JsonException) {
+            throw new MailcowCredentialException('Mailcow returned an invalid credential response.');
+        }
+    }
+
+    private function client(#[SensitiveParameter] string $key): PendingRequest
+    {
+        return Http::acceptJson()
+            ->withHeader('X-API-Key', $key)
+            ->withOptions(['verify' => true])
+            ->withoutRedirecting()
+            ->connectTimeout(2)
+            ->timeout(4);
+    }
+
     /** @return list<stdClass> */
     private function getRows(string $url, #[SensitiveParameter] string $key): array
     {
         try {
-            $response = Http::acceptJson()
-                ->withHeader('X-API-Key', $key)
-                ->withOptions(['verify' => true])
-                ->withoutRedirecting()
-                ->connectTimeout(2)
-                ->timeout(4)
+            $response = $this->client($key)
                 ->retry(2, 200, function (?Throwable $exception): bool {
                     return $exception instanceof ConnectionException
                         || ($exception instanceof RequestException && $exception->response->serverError());

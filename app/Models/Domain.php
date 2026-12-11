@@ -18,6 +18,7 @@ class Domain extends Model
         'source_active' => false,
         'ai_enabled' => false,
         'present_on_server' => false,
+        'access_revision' => 0,
     ];
 
     protected function casts(): array
@@ -27,6 +28,7 @@ class Domain extends Model
             'ai_enabled' => 'boolean',
             'present_on_server' => 'boolean',
             'last_seen_at' => 'immutable_datetime',
+            'access_revision' => 'integer',
         ];
     }
 

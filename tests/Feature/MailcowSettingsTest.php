@@ -2,6 +2,7 @@
 
 use App\Exceptions\AccessSettingsException;
 use App\Models\AccessAuditLog;
+use App\Models\AppSetting;
 use App\Models\Domain;
 use App\Models\Mailbox;
 use App\Models\User;
@@ -52,8 +53,8 @@ test('a failed or partial inventory marks saved records stale and preserves appr
     $firstSync = $inventory->refresh($admin);
     $domain = Domain::query()->sole();
     $mailbox = Mailbox::query()->sole();
-    $settings->setDomain($admin, $domain->id, true);
-    $settings->setMailbox($admin, $mailbox->id, true);
+    $settings->setDomain($admin, $domain->id, true, $domain->access_revision);
+    $mailbox->forceFill(['ai_enabled' => true])->save();
 
     $failedSync = $inventory->refresh($admin);
 
@@ -65,8 +66,8 @@ test('a failed or partial inventory marks saved records stale and preserves appr
         ->and($mailbox->refresh()->ai_enabled)->toBeTrue()
         ->and($mailbox->present_on_server)->toBeTrue()
         ->and($domain->refresh()->ai_enabled)->toBeTrue();
-    expect(fn () => $settings->setMailbox($admin, $mailbox->id, true))->toThrow(AccessSettingsException::class);
-    expect($settings->setMailbox($admin, $mailbox->id, false)['mailbox']['ai_enabled'])->toBeFalse();
+    expect(fn () => $settings->setMailbox($admin, $mailbox->id, true, $mailbox->fresh()->accessVersion(), true))->toThrow(AccessSettingsException::class);
+    expect($settings->setMailbox($admin, $mailbox->id, false, $mailbox->fresh()->accessVersion())['mailbox']['ai_enabled'])->toBeFalse();
     expect($mailboxResponses->isEmpty())->toBeTrue();
 })->with([
     'credentials' => ['unauthorized', 'Mailcow denied access. Check the configured key and allowed server IP.', 1],
@@ -100,8 +101,8 @@ test('empty complete snapshots revoke missing approvals and returning inventory 
     $inventory->refresh($admin);
     $domain = Domain::query()->sole();
     $mailbox = Mailbox::query()->sole();
-    $settings->setDomain($admin, $domain->id, true);
-    $settings->setMailbox($admin, $mailbox->id, true);
+    $settings->setDomain($admin, $domain->id, true, $domain->access_revision);
+    $mailbox->forceFill(['ai_enabled' => true])->save();
     $settings->updateNotificationEmail($admin, 'ops@example.test');
     $lastSeen = $mailbox->last_seen_at;
 
@@ -114,9 +115,9 @@ test('empty complete snapshots revoke missing approvals and returning inventory 
         ->and($mailbox->present_on_server)->toBeFalse()
         ->and($mailbox->hasEffectiveAiAccess())->toBeFalse()
         ->and($domain->refresh()->present_on_server)->toBeFalse();
-    expect(fn () => $settings->setDomain($admin, $domain->id, true))->toThrow(AccessSettingsException::class);
-    expect(fn () => $settings->setMailbox($admin, $mailbox->id, true))->toThrow(AccessSettingsException::class);
-    expect($settings->setMailbox($admin, $mailbox->id, false)['mailbox']['ai_enabled'])->toBeFalse();
+    expect(fn () => $settings->setDomain($admin, $domain->id, true, $domain->fresh()->access_revision))->toThrow(AccessSettingsException::class);
+    expect(fn () => $settings->setMailbox($admin, $mailbox->id, true, $mailbox->fresh()->accessVersion(), true))->toThrow(AccessSettingsException::class);
+    expect($settings->setMailbox($admin, $mailbox->id, false, $mailbox->fresh()->accessVersion())['mailbox']['ai_enabled'])->toBeFalse();
 
     $inventory->refresh($refreshAdmin);
 
@@ -146,8 +147,8 @@ test('a changed source creation timestamp revokes the old approval while a new m
     $inventory->refresh($admin);
     $domain = Domain::query()->sole();
     $mailbox = Mailbox::query()->sole();
-    $settings->setDomain($admin, $domain->id, true);
-    $settings->setMailbox($admin, $mailbox->id, true);
+    $settings->setDomain($admin, $domain->id, true, $domain->access_revision);
+    $mailbox->forceFill(['ai_enabled' => true])->save();
 
     $inventory->refresh($admin);
 
@@ -161,6 +162,16 @@ test('a changed source creation timestamp revokes the old approval while a new m
 test('effective access uses both source states even when the local approvals are retained', function () {
     $domain = Domain::factory()->create(['name' => 'example.test', 'ai_enabled' => true]);
     $mailbox = Mailbox::factory()->for($domain)->create(['email' => 'person@example.test', 'ai_enabled' => true]);
+
+    AppSetting::shared()->forceFill(['inventory_synced_at' => now()])->save();
+    $mailbox->forceFill([
+        'credential_state' => Mailbox::CredentialConnected,
+        'credential_marker' => 'fixture-marker',
+        'credential_remote_id' => 10,
+        'credential_password' => 'fixture-password',
+        'credential_protocols' => ['imap'],
+        'credential_verified_at' => now(),
+    ])->save();
 
     expect($mailbox->hasEffectiveAiAccess())->toBeTrue();
     $domain->update(['source_active' => false]);
@@ -240,14 +251,15 @@ test('saved mailbox approvals and the notification setting survive a database re
         $admin = User::factory()->create();
         app(MailcowInventory::class)->refresh($admin);
         $settings = app(AccessSettings::class);
-        $settings->setDomain($admin, Domain::query()->sole()->id, true);
-        $settings->setMailbox($admin, Mailbox::query()->sole()->id, true);
+        $domain = Domain::query()->sole();
+        $settings->setDomain($admin, $domain->id, true, $domain->access_revision);
+        Mailbox::query()->sole()->forceFill(['ai_enabled' => true])->save();
         $settings->updateNotificationEmail($admin, 'ops@example.test');
 
         DB::purge('mailcow_restart');
         $reconnectedSettings = app(AccessSettings::class);
 
-        expect($reconnectedSettings->mailboxes(1, 25, null, null)['mailboxes'][0]['effective_access'])->toBeTrue()
+        expect($reconnectedSettings->mailboxes(1, 25, null, null)['mailboxes'][0])->toMatchArray(['ai_enabled' => true, 'effective_access' => false, 'credential_status' => 'pending_authorization'])
             ->and($reconnectedSettings->globalSettings())->toBe(['notification_email' => 'ops@example.test']);
     } finally {
         DB::purge('mailcow_restart');

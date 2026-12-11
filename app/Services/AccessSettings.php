@@ -18,14 +18,24 @@ class AccessSettings
 
     public const int MAX_PAGE = 100_000;
 
-    public const string DOMAIN_ACCESS_NOTICE = 'Disabling the domain blocks access to every mailbox and retains individual approvals. Re-enabling it resumes access for still-valid, previously approved mailboxes. New mailboxes require individual approval.';
+    public const int DOMAIN_BATCH_LIMIT = 2;
+
+    private const int REVOCATION_BATCH_LIMIT = 30;
+
+    private const int REVOCATION_BATCH_SECONDS = 12;
+
+    public const string DOMAIN_ACCESS_NOTICE = 'Disabling a domain blocks access immediately and retains individual approvals. Choose previously approved mailboxes to reconnect when enabling a domain. New mailboxes require individual approval.';
+
+    public function __construct(private MailboxCredentials $credentials) {}
 
     /** @return array<string, mixed> */
     public function domains(int $page, int $limit): array
     {
         return DB::transaction(function () use ($page, $limit): array {
             $inventory = AppSetting::shared()->inventoryStatus();
-            $domains = Domain::query()->orderBy('name')->simplePaginate($limit, ['*'], 'page', $page);
+            $domains = Domain::query()->withCount(['mailboxes as pending_revocations' => fn ($query) => $query
+                ->where('credential_state', Mailbox::CredentialRevoking)])
+                ->orderBy('name')->simplePaginate($limit, ['*'], 'page', $page);
 
             return [
                 'domains' => $domains->getCollection()->map($this->domainData(...))->all(),
@@ -40,7 +50,7 @@ class AccessSettings
     public function mailboxes(int $page, int $limit, ?int $domainId, ?string $search): array
     {
         return DB::transaction(function () use ($page, $limit, $domainId, $search): array {
-            $inventory = AppSetting::shared()->inventoryStatus();
+            $settings = AppSetting::shared();
             $query = Mailbox::query()->with('domain')->orderBy('email');
             if ($domainId !== null) {
                 if (! Domain::query()->whereKey($domainId)->exists()) {
@@ -57,48 +67,148 @@ class AccessSettings
             $mailboxes = $query->simplePaginate($limit, ['*'], 'page', $page);
 
             return [
-                'mailboxes' => $mailboxes->getCollection()->map($this->mailboxData(...))->all(),
+                'mailboxes' => $mailboxes->getCollection()->map(fn (Mailbox $mailbox): array => $this->mailboxData($mailbox, $settings))->all(),
                 'next_page' => $mailboxes->hasMorePages() ? $page + 1 : null,
-                'inventory' => $inventory,
+                'inventory' => $settings->inventoryStatus(),
             ];
         });
     }
 
-    /** @return array<string, mixed> */
-    public function setDomain(User $actor, int $id, bool $enabled): array
+    /**
+     * @param  list<array{id: int, revision: string}>  $reconnect
+     * @return array<string, mixed>
+     */
+    public function setDomain(User $actor, int $id, bool $enabled, int $revision, array $reconnect = [], bool $aclConfirmed = false): array
     {
-        return DB::transaction(function () use ($actor, $id, $enabled): array {
+        if (count($reconnect) > self::DOMAIN_BATCH_LIMIT || ($reconnect !== [] && (! $enabled || ! $aclConfirmed))) {
+            throw new AccessSettingsException('Confirm the Mailcow app-password permission for each selected mailbox.');
+        }
+
+        $targets = DB::transaction(function () use ($actor, $id, $enabled, $revision, $reconnect): array {
             $settings = AppSetting::shared(lockForUpdate: true);
             $domain = Domain::query()->find($id) ?? throw new AccessSettingsException('Domain not found.');
 
+            $this->checkRevision($domain->access_revision, $revision);
             if ($enabled && ! $domain->isAvailable()) {
                 throw new AccessSettingsException('This domain is inactive or missing in Mailcow.');
             }
 
+            $selected = $domain->mailboxes()->whereKey(array_column($reconnect, 'id'))->get()->keyBy('id');
+            foreach ($reconnect as $selection) {
+                $mailbox = $selected->get($selection['id']);
+                $mailbox?->setRelation('domain', $domain);
+                if ($mailbox === null || ! $mailbox->ai_enabled || ! $mailbox->isAvailable()
+                    || $mailbox->credential_state === Mailbox::CredentialRevoking
+                    || $mailbox->accessVersion() !== $selection['revision']) {
+                    throw new AccessSettingsException('The selected mailbox approvals changed. Reload settings and review the selection again.');
+                }
+            }
+
             $this->changeApproval($settings, $actor, $domain, $enabled);
 
-            return ['domain' => $this->domainData($domain), 'domain_access_notice' => self::DOMAIN_ACCESS_NOTICE];
+            if ($enabled) {
+                return $selected->mapWithKeys(fn (Mailbox $mailbox): array => [$mailbox->id => $mailbox->accessVersion()])->all();
+            }
+
+            $domain->mailboxes()->whereNotNull('credential_marker')
+                ->where('credential_state', '!=', Mailbox::CredentialRevoking)
+                ->update([
+                    'credential_state' => Mailbox::CredentialRevoking,
+                    'credential_verified_at' => null,
+                    'credential_error' => null,
+                    'access_revision' => DB::raw('access_revision + 1'),
+                ]);
+
+            return $domain->mailboxes()->where('credential_state', Mailbox::CredentialRevoking)
+                ->orderByRaw('credential_error is not null')->orderBy('id')
+                ->limit(self::REVOCATION_BATCH_LIMIT)->pluck('access_revision', 'id')->all();
         });
+
+        $processed = [];
+        $deadline = hrtime(true) + self::REVOCATION_BATCH_SECONDS * 1_000_000_000;
+        foreach ($targets as $mailboxId => $mailboxRevision) {
+            if (! $enabled && hrtime(true) >= $deadline) {
+                break;
+            }
+            $processed[] = $mailboxId;
+            try {
+                if ($enabled) {
+                    $this->credentials->connect($actor, $mailboxId, $mailboxRevision);
+                } else {
+                    $this->credentials->revoke($actor, $mailboxId);
+                }
+            } catch (AccessSettingsException) {
+                // The result below shows the latest state, including any pending revocation.
+            }
+        }
+
+        $settings = AppSetting::shared();
+        $domain = Domain::query()->findOrFail($id);
+        $results = $domain->mailboxes()->whereKey($processed)->orderBy('email')->get()
+            ->map(fn (Mailbox $mailbox): array => $this->mailboxData($mailbox->setRelation('domain', $domain), $settings));
+
+        return [
+            'domain' => $this->domainData($domain),
+            'domain_access_notice' => self::DOMAIN_ACCESS_NOTICE,
+            'mailboxes' => $results->all(),
+        ];
     }
 
     /** @return array<string, mixed> */
-    public function setMailbox(User $actor, int $id, bool $enabled): array
-    {
-        return DB::transaction(function () use ($actor, $id, $enabled): array {
+    public function setMailbox(
+        User $actor,
+        int $id,
+        bool $enabled,
+        string $revision,
+        bool $aclConfirmed = false,
+        bool $retryRevocation = false,
+    ): array {
+        if ($enabled && (! $aclConfirmed || $retryRevocation)) {
+            throw new AccessSettingsException('Confirm that App Passwords is allowed for this mailbox in Mailcow.');
+        }
+        $nextRevision = DB::transaction(function () use ($actor, $id, $enabled, $revision, $retryRevocation): string {
             $settings = AppSetting::shared(lockForUpdate: true);
             $mailbox = Mailbox::query()->with('domain')->find($id) ?? throw new AccessSettingsException('Mailbox not found.');
 
+            $this->checkRevision($mailbox->accessVersion(), $revision);
+            if ($retryRevocation) {
+                if ($mailbox->credential_state !== Mailbox::CredentialRevoking) {
+                    throw new AccessSettingsException('This mailbox has no pending revocation. Reload its current status.');
+                }
+
+                return $revision;
+            }
             if ($enabled && ! $mailbox->isAvailable()) {
                 throw new AccessSettingsException('This mailbox is inactive or missing in Mailcow.');
             }
             if ($enabled && ! $mailbox->domain?->allowsAiAccess()) {
                 throw new AccessSettingsException('Enable AI access for the available parent domain before approving this mailbox.');
             }
+            if ($enabled && $mailbox->credential_state === Mailbox::CredentialRevoking) {
+                throw new AccessSettingsException('Complete the pending credential revocation before enabling this mailbox.');
+            }
 
             $this->changeApproval($settings, $actor, $mailbox, $enabled);
+            if (! $enabled) {
+                $mailbox->requireCredentialRevocation();
+                if ($mailbox->credential_marker === null && $mailbox->credential_state === Mailbox::CredentialBlocked) {
+                    $mailbox->credential_state = Mailbox::CredentialNone;
+                    $mailbox->credential_error = null;
+                    $mailbox->access_revision++;
+                    $mailbox->save();
+                }
+            }
 
-            return ['mailbox' => $this->mailboxData($mailbox)];
+            return $mailbox->accessVersion();
         });
+
+        if ($enabled) {
+            $this->credentials->connect($actor, $id, $nextRevision);
+        } else {
+            $this->credentials->revoke($actor, $id);
+        }
+
+        return ['mailbox' => $this->mailboxData(Mailbox::query()->with('domain')->findOrFail($id), AppSetting::shared())];
     }
 
     /** @return array{notification_email: ?string} */
@@ -125,20 +235,28 @@ class AccessSettings
 
     private function changeApproval(AppSetting $settings, User $actor, Domain|Mailbox $record, bool $enabled): void
     {
-        if ($enabled && ($settings->inventory_error !== null || $settings->inventory_synced_at === null)) {
+        if ($enabled && ! $settings->hasUsableInventory()) {
             throw new AccessSettingsException('Refresh Mailcow successfully before enabling access.');
         }
 
         $previous = $record->ai_enabled;
         if ($previous !== $enabled) {
             $record->ai_enabled = $enabled;
+            $record->access_revision++;
             $record->save();
             $type = $record instanceof Domain ? 'domain' : 'mailbox';
             AccessAuditLog::record($actor, 'set_'.$type.'_access', $type, $record->id, $previous, $enabled);
         }
     }
 
-    /** @return array{id: int, name: string, ai_enabled: bool, source_active: bool, present_on_server: bool, last_seen_at: ?string} */
+    private function checkRevision(int|string $saved, int|string $requested): void
+    {
+        if ($saved !== $requested) {
+            throw new AccessSettingsException('Access settings changed. Reload settings before retrying.');
+        }
+    }
+
+    /** @return array{id: int, name: string, ai_enabled: bool, source_active: bool, present_on_server: bool, last_seen_at: ?string, revision: int, pending_revocations: int} */
     private function domainData(Domain $domain): array
     {
         return [
@@ -148,11 +266,14 @@ class AccessSettings
             'source_active' => $domain->source_active,
             'present_on_server' => $domain->present_on_server,
             'last_seen_at' => $domain->last_seen_at?->toISOString(),
+            'revision' => $domain->access_revision,
+            'pending_revocations' => $domain->pending_revocations ?? $domain->mailboxes()
+                ->where('credential_state', Mailbox::CredentialRevoking)->count(),
         ];
     }
 
-    /** @return array{id: int, email: string, domain_id: int, domain: string, ai_enabled: bool, effective_access: bool, source_active: bool, present_on_server: bool, last_seen_at: ?string} */
-    private function mailboxData(Mailbox $mailbox): array
+    /** @return array<string, mixed> */
+    private function mailboxData(Mailbox $mailbox, AppSetting $settings): array
     {
         return [
             'id' => $mailbox->id,
@@ -160,7 +281,15 @@ class AccessSettings
             'domain_id' => $mailbox->domain_id,
             'domain' => $mailbox->domain->name,
             'ai_enabled' => $mailbox->ai_enabled,
-            'effective_access' => $mailbox->hasEffectiveAiAccess(),
+            'effective_access' => $mailbox->hasEffectiveAiAccess($settings),
+            'revision' => $mailbox->accessVersion(),
+            'credential_status' => $mailbox->ai_enabled && $mailbox->credential_state === Mailbox::CredentialNone
+                ? 'pending_authorization'
+                : $mailbox->credential_state,
+            'allowed_protocols' => $mailbox->credential_protocols ?? [],
+            'credential_error' => $mailbox->credential_error,
+            'verified_at' => $mailbox->credential_verified_at?->toISOString(),
+            'revoked_at' => $mailbox->credential_revoked_at?->toISOString(),
             'source_active' => $mailbox->source_active,
             'present_on_server' => $mailbox->present_on_server,
             'last_seen_at' => $mailbox->last_seen_at?->toISOString(),

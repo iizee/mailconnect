@@ -1,8 +1,12 @@
 <?php
 
+use App\Exceptions\MailcowCredentialException;
 use App\Mcp\OAuth\ConnectorOAuth;
 use App\Mcp\OAuth\ResourceAccessToken;
+use App\Models\Domain;
+use App\Models\Mailbox;
 use App\Models\User;
+use App\Services\MailcowService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request as HttpRequest;
 use Illuminate\Support\Facades\Http;
@@ -188,6 +192,8 @@ test('administrators refresh Mailcow and share audited local access settings thr
     config(['services.mailcow.url' => 'https://mail.example.test/api/v1', 'services.mailcow.key' => 'fixture-api-key']);
     Mail::fake();
     Http::preventStrayRequests();
+    $this->partialMock(MailcowService::class)->shouldReceive('verifySource')->twice()
+        ->andThrow(new MailcowCredentialException('Mailcow denied credential access.', true));
     Http::fake([
         'https://mail.example.test/api/v1/get/domain/all' => Http::response([
             ['domain_name' => 'Zulu.test', 'active' => 0],
@@ -221,7 +227,14 @@ test('administrators refresh Mailcow and share audited local access settings thr
     $domainList = $call('list_domains')->json('result.structuredContent.domains');
     expect(array_column($domainList, 'name'))->toBe(['alpha.test', 'zulu.test']);
     $domain = $domainList[0]['id'];
-    $call('set_domain_access', ['id' => $domainList[1]['id'], 'enabled' => true])
+    $domainChange = fn (int $id, bool $enabled): array => [
+        'id' => $id, 'enabled' => $enabled, 'revision' => Domain::query()->findOrFail($id)->access_revision,
+    ];
+    $mailboxChange = fn (int $id, bool $enabled): array => [
+        'id' => $id, 'enabled' => $enabled, 'revision' => Mailbox::query()->find($id)?->accessVersion() ?? '0:0',
+        'acl_confirmed' => $enabled,
+    ];
+    $call('set_domain_access', $domainChange($domainList[1]['id'], true))
         ->assertJsonPath('result.isError', true);
     $mailboxes = $call('list_mailboxes', ['domain_id' => $domain])->json('result.structuredContent.mailboxes');
     expect(array_column($mailboxes, 'email'))->toBe(['able@alpha.test', 'off@alpha.test', 'zulu@alpha.test'])
@@ -234,22 +247,25 @@ test('administrators refresh Mailcow and share audited local access settings thr
     $call('list_mailboxes', ['limit' => 1, 'page' => 2])
         ->assertJsonPath('result.structuredContent.mailboxes.0.id', $off);
     $call('list_mailboxes', ['limit' => 101])->assertJsonPath('result.isError', true);
-    $call('set_mailbox_access', ['id' => $able, 'enabled' => true])->assertJsonPath('result.isError', true);
+    $call('set_mailbox_access', $mailboxChange($able, true))->assertJsonPath('result.isError', true);
     $call('set_domain_access', ['id' => $domain, 'enabled' => '1'])->assertJsonPath('result.isError', true);
-    $call('set_domain_access', ['id' => $domain, 'enabled' => true])->assertJsonPath('result.structuredContent.domain.ai_enabled', true);
-    $call('set_mailbox_access', ['id' => $off, 'enabled' => true])->assertJsonPath('result.isError', true);
-    $call('set_mailbox_access', ['id' => 999, 'enabled' => true])->assertJsonPath('result.isError', true);
-    $call('set_mailbox_access', ['id' => $able, 'enabled' => true])->assertJsonPath('result.structuredContent.mailbox.effective_access', true);
-    $call('set_mailbox_access', ['id' => $zulu, 'enabled' => true]);
-    $call('set_domain_access', ['id' => $domain, 'enabled' => false], $otherToken);
+    $stale = $mailboxChange($able, true);
+    $call('set_domain_access', $domainChange($domain, true))->assertJsonPath('result.structuredContent.domain.ai_enabled', true);
+    $call('set_mailbox_access', $stale)->assertJsonPath('result.isError', true)->assertSee('Reload settings');
+    $call('set_mailbox_access', $mailboxChange($off, true))->assertJsonPath('result.isError', true);
+    $call('set_mailbox_access', $mailboxChange(999, true))->assertJsonPath('result.isError', true);
+    $call('set_mailbox_access', [...$mailboxChange($able, true), 'acl_confirmed' => false])->assertJsonPath('result.isError', true);
+    $call('set_mailbox_access', $mailboxChange($able, true))->assertJsonPath('result.structuredContent.mailbox.credential_status', 'blocked');
+    $call('set_mailbox_access', $mailboxChange($zulu, true));
+    $call('set_domain_access', $domainChange($domain, false), $otherToken);
     $call('list_mailboxes', ['search' => 'ABLE'])
         ->assertJsonPath('result.structuredContent.mailboxes.0.ai_enabled', true)
         ->assertJsonPath('result.structuredContent.mailboxes.0.effective_access', false);
-    $call('set_domain_access', ['id' => $domain, 'enabled' => true], $otherToken);
-    $call('set_mailbox_access', ['id' => $zulu, 'enabled' => false], $otherToken);
+    $call('set_domain_access', $domainChange($domain, true), $otherToken);
+    $call('set_mailbox_access', $mailboxChange($zulu, false), $otherToken);
     $call('refresh_mailcow_inventory')->assertJsonPath('result.structuredContent.inventory.status', 'fresh');
     expect(array_column($call('list_mailboxes')->json('result.structuredContent.mailboxes'), 'effective_access'))
-        ->toBe([true, false, false, false]);
+        ->toBe([false, false, false, false]);
     $call('update_global_settings', ['notification_email' => 'invalid'])->assertJsonPath('result.isError', true);
     $call('update_global_settings')->assertJsonPath('result.isError', true);
     $call('update_global_settings', ['notification_email' => 'Ops@example.test'])
@@ -319,6 +335,10 @@ test('a token missing the MCP scope gets the appropriate transport or tool chall
 });
 
 test('refresh rotates grants and inactive, expired, revoked and wrong-audience access is denied', function () {
+    Http::preventStrayRequests();
+    Http::fake();
+    $write = ['name' => 'set_mailbox_access', 'arguments' => ['id' => 1, 'enabled' => true, 'revision' => '0:0', 'acl_confirmed' => true]];
+    mcpRequest($this, 'tools/call', $write)->assertUnauthorized();
     $admin = User::factory()->create();
     $tokens = mcpExchange($this, mcpApprove($this, $admin))->assertOk()->json();
     $newTokens = mcpRefresh($this, $tokens['refresh_token'])->assertOk()->json();
@@ -338,12 +358,15 @@ test('refresh rotates grants and inactive, expired, revoked and wrong-audience a
 
     $admin->forceFill(['is_active' => false])->save();
     mcpRequest($this, 'tools/list', bearer: $newTokens['access_token'])->assertForbidden();
+    mcpRequest($this, 'tools/call', $write, $newTokens['access_token'])->assertForbidden();
     mcpRefresh($this, $newTokens['refresh_token'])->assertBadRequest();
     $this->actingAs($admin, 'web')->get(mcpAuthorizationUrl($this))->assertForbidden();
     $admin->forceFill(['is_active' => true])->save();
 
     $this->artisan('mcp:revoke', ['admin' => $admin->id])->assertSuccessful();
     mcpRequest($this, 'tools/list', bearer: $newTokens['access_token'])->assertUnauthorized();
+    mcpRequest($this, 'tools/call', $write, $newTokens['access_token'])->assertUnauthorized();
+    Http::assertNothingSent();
     mcpRefresh($this, $newTokens['refresh_token'])->assertBadRequest();
 
     Passport::tokensExpireIn(new DateInterval('PT0S'));

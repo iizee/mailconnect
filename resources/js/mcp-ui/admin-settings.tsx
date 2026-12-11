@@ -4,6 +4,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -15,6 +16,7 @@ import { ToolError, type CallTool, type Domain, type Inventory, type Mailbox } f
 
 const logoUrl = 'data:image/svg+xml,' + encodeURIComponent(logo);
 const limit = 100;
+const domainBatchLimit = 2;
 const refreshStatus = 'Refreshing Mailcow inventory…';
 const syncTimeFormat = new Intl.DateTimeFormat(undefined, {
     year: 'numeric',
@@ -28,6 +30,16 @@ const syncTimeFormat = new Intl.DateTimeFormat(undefined, {
 
 type InventoryView = { domains: Domain[]; mailboxes: Mailbox[]; status: Inventory; notice: string };
 type Feedback = { message: string; error?: boolean };
+type AccessChange = { domain: Domain; enabled: boolean } | { mailbox: Mailbox; enabled: boolean; retryRevocation?: boolean };
+
+const credentialLabels: Record<Mailbox['credential_status'], string> = {
+    none: 'No credential',
+    pending_authorization: 'Awaiting authorization',
+    provisioning: 'Provisioning incomplete',
+    connected: 'Credential verified',
+    blocked: 'Credential blocked',
+    revocation_pending: 'Revocation pending',
+};
 
 const available = (record: Domain | Mailbox) => record.present_on_server && record.source_active;
 const sourceLabel = (record: Domain | Mailbox) => !record.present_on_server ? 'Removed' : record.source_active ? 'Available' : 'Inactive';
@@ -90,8 +102,10 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
     const [busy, setBusy] = useState('');
     const [feedback, setFeedback] = useState<Feedback | null>(null);
     const [emailFeedback, setEmailFeedback] = useState<Feedback | null>(null);
-    const [change, setChange] = useState<{ domain: Domain; enabled: boolean }>();
-    const domainSwitch = useRef<HTMLElement | null>(null);
+    const [change, setChange] = useState<AccessChange>();
+    const [aclConfirmed, setAclConfirmed] = useState(false);
+    const [reconnect, setReconnect] = useState<number[]>([]);
+    const accessControl = useRef<HTMLElement | null>(null);
     const generalSettingsHeading = useRef<HTMLHeadingElement>(null);
     const working = useRef(false);
 
@@ -163,7 +177,11 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
             } catch (error) {
                 if (error instanceof ToolError && error.inventory) {
                     const status = error.inventory;
-                    setInventory((current) => current && { ...current, status });
+                    setInventory((current) => current && {
+                        ...current,
+                        status,
+                        mailboxes: current.mailboxes.map((mailbox) => ({ ...mailbox, effective_access: false })),
+                    });
                 }
                 throw error;
             }
@@ -182,33 +200,60 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
         });
     }
 
-    function saveDomain() {
-        if (!change) return;
-        const { domain, enabled } = change;
-        setChange(undefined);
-        void run('Saving domain approval…', async (tool) => {
-            const result = await tool('set_domain_access', { id: domain.id, enabled });
+    function confirmChange(request: AccessChange) {
+        if (working.current) return;
+        accessControl.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        setAclConfirmed(false);
+        setReconnect([]);
+        setChange(request);
+    }
+
+    function saveDomain(domain: Domain, enabled: boolean) {
+        const selected = reconnectOptions.filter(({ id }) => reconnect.includes(id));
+        void run(enabled ? 'Updating domain access…' : 'Revoking domain credentials…', async (tool) => {
+            const result = await tool('set_domain_access', {
+                id: domain.id, enabled, revision: domain.revision, acl_confirmed: aclConfirmed,
+                reconnect: selected.map(({ id, revision }) => ({ id, revision })),
+            });
+            const updated = new Map(result.mailboxes.map((mailbox) => [mailbox.id, mailbox]));
             setInventory((current) => current && {
                 ...current,
                 domains: current.domains.map((item) => item.id === domain.id ? result.domain : item),
-                mailboxes: current.mailboxes.map((item) => item.domain_id === domain.id ? {
-                    ...item,
-                    effective_access: result.domain.ai_enabled && available(result.domain) && item.ai_enabled && available(item),
-                } : item),
+                mailboxes: current.mailboxes.map((item) => updated.get(item.id) ??
+                    (item.domain_id === domain.id && !result.domain.ai_enabled ? { ...item, effective_access: false } : item)),
             });
-            await recheck(tool, 'Domain approval saved.');
+            const pending = result.domain.pending_revocations;
+            const connected = result.mailboxes.filter((mailbox) => mailbox.effective_access).length;
+            const message = enabled
+                ? 'Domain access enabled. ' + (selected.length ? connected + ' of ' + selected.length + ' selected mailboxes connected.' : 'Individual approvals are ready for review.')
+                : 'Domain access disabled. ' + (pending ? pending + ' credential revocations still pending.' : 'Connector credentials cleared.');
+            await recheck(tool, message);
         });
     }
 
-    function saveMailbox(mailbox: Mailbox, enabled: boolean) {
-        void run('Saving mailbox approval…', async (tool) => {
-            const result = await tool('set_mailbox_access', { id: mailbox.id, enabled });
+    function saveMailbox(mailbox: Mailbox, enabled: boolean, retryRevocation = false) {
+        void run(enabled ? 'Verifying mailbox access…' : 'Revoking mailbox access…', async (tool) => {
+            const result = await tool('set_mailbox_access', {
+                id: mailbox.id, enabled, revision: mailbox.revision,
+                acl_confirmed: aclConfirmed, retry_revocation: retryRevocation,
+            });
             setInventory((current) => current && {
                 ...current,
                 mailboxes: current.mailboxes.map((item) => item.id === mailbox.id ? result.mailbox : item),
             });
-            await recheck(tool, 'Mailbox approval saved.');
+            const saved = result.mailbox;
+            const message = enabled
+                ? saved.effective_access ? 'Mailbox connected for IMAP.' : 'Mailbox access remains blocked.'
+                : saved.credential_status === 'revocation_pending' ? 'Access is blocked. Credential revocation is pending.' : 'Connector credential cleared.';
+            await recheck(tool, message);
         });
+    }
+
+    function saveAccess() {
+        if (!change) return;
+        if ('domain' in change) saveDomain(change.domain, change.enabled);
+        else saveMailbox(change.mailbox, change.enabled, change.retryRevocation);
+        setChange(undefined);
     }
 
     function saveEmail(event: FormEvent<HTMLFormElement>) {
@@ -230,9 +275,13 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
         heading.scrollIntoView({ behavior: reducedMotion ? 'instant' : 'smooth', block: 'start' });
     }
 
-    const impact = change ? (byDomain.get(change.domain.id) ?? []).filter((mailbox) =>
-        change.enabled ? mailbox.ai_enabled && available(mailbox) : mailbox.effective_access,
-    ).length : 0;
+    const changingDomain = change && 'domain' in change ? change.domain : undefined;
+    const changingMailbox = change && 'mailbox' in change ? change.mailbox : undefined;
+    const reconnectOptions = changingDomain && change?.enabled
+        ? (groups?.find(({ domain }) => domain.id === changingDomain.id)?.mailboxes ?? []).filter((mailbox) =>
+            mailbox.ai_enabled && available(mailbox) && mailbox.credential_status !== 'revocation_pending')
+        : [];
+    const needsAcl = !!change?.enabled && (!!changingMailbox || reconnect.length > 0);
     const status = inventory?.status;
     const refreshing = busy === refreshStatus;
     const lastSynced = status?.last_synced_at;
@@ -298,7 +347,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                         {[
                             ['Domains', inventory.domains.filter((domain) => domain.present_on_server).length],
                             ['Mailboxes', inventory.mailboxes.filter((mailbox) => mailbox.present_on_server).length],
-                            ['Effective approvals', inventory.mailboxes.filter((mailbox) => mailbox.effective_access).length],
+                            ['Connected mailboxes', inventory.mailboxes.filter((mailbox) => mailbox.effective_access).length],
                         ].map(([label, count]) => (
                             <div key={label} className="flex flex-col gap-1 rounded-lg border bg-card px-2.5 py-3 sm:px-4">
                                 <dt className="text-xs text-muted-foreground sm:text-sm">{label}</dt>
@@ -341,21 +390,26 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                                         <div className="min-w-0">
                                             <h3 id={'domain-' + domain.id} className="font-semibold wrap-anywhere">{domain.name}</h3>
                                             <p className="text-xs text-muted-foreground">{sourceLabel(domain)} · {mailboxes.length} {mailboxes.length === 1 ? 'mailbox' : 'mailboxes'}</p>
+                                            {domain.pending_revocations > 0 && (
+                                                <p className="text-xs text-muted-foreground">{domain.pending_revocations} pending {domain.pending_revocations === 1 ? 'revocation' : 'revocations'}</p>
+                                            )}
                                         </div>
-                                        <Label className="gap-2 whitespace-nowrap font-normal">
-                                            Domain approval
-                                            <Switch
-                                                aria-label={'Approve domain ' + domain.name}
-                                                checked={domain.ai_enabled}
-                                                aria-disabled={!!busy}
-                                                disabled={!domain.ai_enabled && (!available(domain) || !canEnable)}
-                                                onCheckedChange={(enabled) => {
-                                                    if (working.current) return;
-                                                    domainSwitch.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-                                                    setChange({ domain, enabled });
-                                                }}
-                                            />
-                                        </Label>
+                                        <div className="flex flex-wrap items-center gap-3">
+                                            {!domain.ai_enabled && domain.pending_revocations > 0 && (
+                                                <Button variant="outline" size="sm" disabled={!!busy} onClick={() => confirmChange({ domain, enabled: false })}>
+                                                    Retry domain revocation
+                                                </Button>
+                                            )}
+                                            <Label className="gap-2 whitespace-nowrap font-normal">
+                                                Domain approval
+                                                <Switch
+                                                    aria-label={'Approve domain ' + domain.name}
+                                                    checked={domain.ai_enabled}
+                                                    disabled={!!busy || (!domain.ai_enabled && (!available(domain) || !canEnable))}
+                                                    onCheckedChange={(enabled) => confirmChange({ domain, enabled })}
+                                                />
+                                            </Label>
+                                        </div>
                                     </div>
                                     {mailboxes.length === 0 ? <p className="border-t px-3 py-3 text-sm text-muted-foreground">No mailboxes in this domain.</p> : (
                                         <ul className="divide-y border-t">
@@ -365,21 +419,31 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                                                         <p className="text-sm font-medium wrap-anywhere">{mailbox.email}</p>
                                                         <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                                                             <span>{sourceLabel(mailbox)}</span>
+                                                            <span>{mailbox.ai_enabled ? 'Approved' : 'No individual approval'}</span>
                                                             <Badge variant="outline" className={mailbox.effective_access ? 'border-brand-mint bg-brand-accent/20 text-foreground' : ''}>
-                                                                {mailbox.effective_access ? 'Access enabled' : mailbox.ai_enabled ? 'Approval retained · access blocked' : 'Access off'}
+                                                                {mailbox.effective_access ? 'Access enabled' : 'Access off'}
                                                             </Badge>
+                                                            <span>{credentialLabels[mailbox.credential_status]}</span>
+                                                            {mailbox.allowed_protocols.length > 0 && <span>{mailbox.allowed_protocols.map((protocol) => protocol.toUpperCase()).join(', ')}</span>}
                                                         </div>
+                                                        {mailbox.credential_error && <p className="mt-1 text-xs text-destructive wrap-anywhere">{mailbox.credential_error}</p>}
                                                     </div>
-                                                    <Label className="gap-2 whitespace-nowrap font-normal">
-                                                        Individual approval
-                                                        <Switch
-                                                            aria-label={'Approve mailbox ' + mailbox.email}
-                                                            checked={mailbox.ai_enabled}
-                                                            aria-disabled={!!busy}
-                                                            disabled={!mailbox.ai_enabled && (!canEnable || !available(mailbox) || !available(domain) || !domain.ai_enabled)}
-                                                            onCheckedChange={(enabled) => saveMailbox(mailbox, enabled)}
-                                                        />
-                                                    </Label>
+                                                    <div className="flex flex-wrap items-center gap-2">
+                                                        {mailbox.credential_status === 'revocation_pending' && (
+                                                            <Button size="sm" variant="outline" disabled={!!busy} onClick={() => confirmChange({ mailbox, enabled: false, retryRevocation: true })}>
+                                                                Retry revocation
+                                                            </Button>
+                                                        )}
+                                                        {mailbox.ai_enabled && (
+                                                            <Button size="sm" variant="outline" disabled={!!busy} onClick={() => confirmChange({ mailbox, enabled: false })}>Disable</Button>
+                                                        )}
+                                                        {!mailbox.effective_access && mailbox.credential_status !== 'revocation_pending' && (
+                                                            <Button size="sm" disabled={!!busy || !canEnable || !available(mailbox) || !available(domain) || !domain.ai_enabled}
+                                                                onClick={() => confirmChange({ mailbox, enabled: true })}>
+                                                                {mailbox.credential_status === 'blocked' || mailbox.credential_status === 'provisioning' ? 'Retry authorization' : 'Authorize mailbox'}
+                                                            </Button>
+                                                        )}
+                                                    </div>
                                                 </li>
                                             ))}
                                         </ul>
@@ -414,19 +478,55 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
 
             <Dialog open={!!change} onOpenChange={(open) => { if (!open) setChange(undefined); }}>
                 {change && (
-                    <DialogContent onCloseAutoFocus={(event) => { event.preventDefault(); domainSwitch.current?.focus(); }}>
+                    <DialogContent onCloseAutoFocus={(event) => { event.preventDefault(); accessControl.current?.focus(); }}>
                         <DialogHeader>
                             <ShieldCheck className="size-5 text-muted-foreground" aria-hidden="true" />
-                            <DialogTitle className="wrap-anywhere">{change.enabled ? 'Enable ' : 'Disable '}{change.domain.name}?</DialogTitle>
+                            <DialogTitle className="wrap-anywhere">
+                                {change.enabled ? (changingDomain ? 'Enable ' : 'Authorize ') : 'mailbox' in change && change.retryRevocation ? 'Retry revocation for ' : 'Disable '}
+                                {changingDomain?.name ?? changingMailbox?.email}?
+                            </DialogTitle>
                             <DialogDescription>
                                 {change.enabled
-                                    ? 'Based on the current inventory, access will resume for ' + impact + ' previously approved, available mailbox' + (impact === 1 ? '.' : 'es.')
-                                    : 'Based on the current inventory, this will block access for ' + impact + ' currently approved mailbox' + (impact === 1 ? '.' : 'es.') + ' Individual approvals will be retained.'}
+                                    ? changingDomain
+                                        ? 'Select up to ' + domainBatchLimit + ' displayed, previously approved mailboxes to reconnect now. Remaining mailboxes can be authorized individually.'
+                                        : 'Create or verify an IMAP-only app password for this mailbox.'
+                                    : changingDomain
+                                        ? 'Block access to every mailbox in this domain immediately, keep individual approvals, and revoke connector credentials in batches.'
+                                        : 'Block access immediately and revoke the connector app password for this mailbox.'}
                             </DialogDescription>
                         </DialogHeader>
+                        {reconnectOptions.length > 0 && (
+                            <fieldset className="grid max-h-45 gap-2 overflow-y-auto p-1">
+                                <legend className="mb-2 text-sm font-medium">Mailboxes to reconnect</legend>
+                                {reconnectOptions.map(({ id, email }) => (
+                                    <Label key={id} className="items-start gap-2 font-normal wrap-anywhere">
+                                        <Checkbox
+                                            checked={reconnect.includes(id)}
+                                            disabled={reconnect.length >= domainBatchLimit && !reconnect.includes(id)}
+                                            onCheckedChange={(checked) => {
+                                                setAclConfirmed(false);
+                                                setReconnect((current) => checked === true ? [...current, id] : current.filter((selected) => selected !== id));
+                                            }}
+                                        />
+                                        {email}
+                                    </Label>
+                                ))}
+                            </fieldset>
+                        )}
+                        {needsAcl && (
+                            <Label className="items-start gap-2 font-normal">
+                                <Checkbox checked={aclConfirmed} onCheckedChange={(checked) => setAclConfirmed(checked === true)} />
+                                I checked that Mailcow allows App Passwords for {changingMailbox ? 'this mailbox' : 'the selected mailboxes'}.
+                            </Label>
+                        )}
                         <DialogFooter>
                             <DialogClose asChild><Button variant="outline">Cancel</Button></DialogClose>
-                            <Button type="button" onClick={saveDomain}>{change.enabled ? 'Enable domain' : 'Disable domain'}</Button>
+                            <Button type="button" disabled={needsAcl && !aclConfirmed} onClick={saveAccess}>
+                                {change.enabled
+                                    ? changingDomain ? 'Enable domain' : 'Authorize mailbox'
+                                    : changingDomain?.ai_enabled === false || ('mailbox' in change && change.retryRevocation)
+                                        ? 'Retry revocation' : changingDomain ? 'Disable domain' : 'Disable mailbox'}
+                            </Button>
                         </DialogFooter>
                     </DialogContent>
                 )}

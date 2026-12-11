@@ -1,9 +1,11 @@
 <?php
 
+use App\Exceptions\MailcowCredentialException;
 use App\Models\AppSetting;
 use App\Models\Domain;
 use App\Models\Mailbox;
 use App\Models\User;
+use App\Services\MailcowService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
 
@@ -151,6 +153,8 @@ test('local administrators share validated settings and each preview action uses
     $second = User::factory()->create();
     $domain = Domain::factory()->create();
     $mailbox = Mailbox::factory()->for($domain)->create();
+    $this->mock(MailcowService::class)->shouldReceive('verifySource')->once()
+        ->andThrow(new MailcowCredentialException('Mailcow denied credential access.', true));
     AppSetting::shared()->forceFill(['inventory_synced_at' => now()])->save();
     $call = fn (string $name, array $arguments = []) => $this->postJson(
         '/ui-preview/tools/'.$name, $arguments, ['X-CSRF-TOKEN' => session()->token()],
@@ -159,15 +163,18 @@ test('local administrators share validated settings and each preview action uses
 
     $call('open_admin_settings')->assertNotFound();
     $call('set_domain_access', ['id' => $domain->id, 'enabled' => 'true'])->assertUnprocessable();
-    $call('set_domain_access', ['id' => $domain->id, 'enabled' => true])->assertOk();
+    $call('set_domain_access', ['id' => $domain->id, 'enabled' => true, 'revision' => $domain->access_revision])->assertOk();
     $call('update_global_settings', ['notification_email' => 'fixture@example.test'])->assertOk();
 
     $this->actingAs($second)->withSession(['_token' => 'second-session']);
     $call('get_global_settings')->assertJsonPath('structuredContent.notification_email', 'fixture@example.test');
-    $call('set_mailbox_access', ['id' => $mailbox->id, 'enabled' => true, 'actor_user_id' => $first->id])
-        ->assertJsonPath('structuredContent.mailbox.effective_access', true);
+    $call('set_mailbox_access', [
+        'id' => $mailbox->id, 'enabled' => true, 'actor_user_id' => $first->id,
+        'revision' => $mailbox->fresh()->accessVersion(), 'acl_confirmed' => true,
+    ])->assertJsonPath('structuredContent.mailbox.credential_status', 'blocked');
     $call('update_global_settings', ['notification_email' => 'invalid'])->assertUnprocessable();
-    $call('list_mailboxes')->assertJsonPath('structuredContent.mailboxes.0.effective_access', true);
+    $call('list_mailboxes')->assertJsonPath('structuredContent.mailboxes.0.ai_enabled', true)
+        ->assertJsonPath('structuredContent.mailboxes.0.effective_access', false);
     $call('update_global_settings', ['notification_email' => null])->assertJsonPath('structuredContent.notification_email', null);
 
     $this->assertDatabaseHas('access_audit_logs', ['actor_user_id' => $first->id, 'action' => 'set_domain_access']);

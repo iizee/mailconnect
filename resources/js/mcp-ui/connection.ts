@@ -5,12 +5,20 @@
 };
 
 type Source = { id: number; ai_enabled: boolean; source_active: boolean; present_on_server: boolean };
-export type Domain = Source & { name: string };
-export type Mailbox = Source & { email: string; domain_id: number; effective_access: boolean };
+export type Domain = Source & { name: string; revision: number; pending_revocations: number };
+export type Mailbox = Source & {
+    email: string;
+    domain_id: number;
+    effective_access: boolean;
+    revision: string;
+    credential_status: 'none' | 'pending_authorization' | 'provisioning' | 'connected' | 'blocked' | 'revocation_pending';
+    allowed_protocols: string[];
+    credential_error: string | null;
+};
 
 type Page = { next_page: number | null; inventory: Inventory };
 type Pagination = { page: number; limit: number };
-type Approval = { id: number; enabled: boolean };
+type Approval = { id: number; enabled: boolean; acl_confirmed?: boolean };
 type Settings = { notification_email: string | null };
 type Profile = { displayName: string };
 type InventorySummary = { inventory: Inventory; domain_count: number; mailbox_count: number };
@@ -21,8 +29,8 @@ type Tools = {
     list_domains: [Pagination, Page & { domains: Domain[]; domain_access_notice: string }];
     list_mailboxes: [Pagination, Page & { mailboxes: Mailbox[] }];
     refresh_mailcow_inventory: [Record<string, never>, InventorySummary];
-    set_domain_access: [Approval, { domain: Domain }];
-    set_mailbox_access: [Approval, { mailbox: Mailbox }];
+    set_domain_access: [Approval & { revision: number; reconnect?: Pick<Mailbox, 'id' | 'revision'>[] }, { domain: Domain; mailboxes: Mailbox[] }];
+    set_mailbox_access: [Approval & { revision: string; retry_revocation?: boolean }, { mailbox: Mailbox }];
     update_global_settings: [Settings, Settings];
 };
 

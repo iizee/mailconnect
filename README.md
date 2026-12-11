@@ -42,6 +42,28 @@ The dashboard's local preview and the MCP resource use the same React interface.
 | Sandboxed widget | Passed in headless Chrome with a simulated MCP host. The built resource initialized, applied host dark mode, loaded inventory, handled a simulated host cancellation, and saved an approval after confirmation from the server stub. |
 | Manual deployment and actual ChatGPT Business host | Pending developer update. Real-host rendering, OAuth, confirmations, persistence across chats, and live Mailcow GET discovery remain to be verified. |
 
+## Phase 2.1 mailbox authorization status
+
+Existing mailbox selections carry forward as pending authorization. In administration settings, authorize each mailbox under an enabled domain and confirm that its Mailcow **App Passwords** permission is enabled. A mailbox connects after Mailcow reports an active IMAP-only credential and TLS authentication succeeds on port 993. Domain disable blocks access immediately, preserves individual selections, and attempts to revoke owned credentials within a bounded request. Retry any pending revocations from the domain or mailbox. Domain re-enable can reconnect up to two explicitly selected retained approvals per request.
+
+Apply the new migration with `php artisan migrate --no-interaction` and build the embedded UI with `npm run build`. Continue using the existing `APP_KEY`, HTTPS `MAILCOW_API_URL`, and server-side read-write `MAILCOW_API_KEY`. The IMAP hostname comes from the API URL. The credential lock uses the existing database cache lock table. Refresh the Mailcow inventory before approving access. If ChatGPT still shows the old tool schema after the manual update, refresh the connector's tools or reconnect it.
+
+| Gate | Status and evidence |
+| --- | --- |
+| Deployed Mailcow contract | Passed read-only. The authenticated version endpoint reported `2026-07b` and the password policy reported a 16-character minimum. The deployed Swagger spec and release source confirm create, mailbox-scoped lookup and delete. The connector uses 48-character generated passwords. [Instance API specification](https://mail.zaksys.com/api/openapi.yaml) · [Mailcow 2026-07b app-password code](https://github.com/mailcow/mailcow-dockerized/blob/2026-07b/data/web/inc/functions.app_passwd.inc.php) |
+| Mailcow mailbox permissions | Pending for the designated live test inboxes. This release's admin API exposes no read endpoint for the mailbox user's `app_passwds` ACL, so the authenticated operator confirms it in the settings dialog before authorizing access. The connector leaves Mailcow ACLs untouched. |
+| Credential lifecycle and regressions | `php artisan test --compact` passed 69 tests and 833 assertions. The focused mailbox credential suite passed 14 tests and 328 assertions using isolated SQLite, fake Mailcow HTTP and fake IMAP. Coverage includes permission gates, stale requests, overlapping operations, TLS, ownership, timeouts, encryption, redaction and recovery after a database write failure. |
+| Embedded app build | Passed locally with `npm run typecheck` and `npm run build`. Actual ChatGPT approval prompts and rendering remain pending. |
+| Manual deployment and live acceptance | Pending developer update and authorization. Complete the checklist below with designated test mailboxes. |
+| Phase 2.5 feasibility | Deferred at the developer's direction. |
+
+Confirm permission for live app-password writes before testing with two designated mailboxes A and B in separate domains and an unapproved mailbox C.
+
+- Authorize A and B independently in ChatGPT. Confirm each has one active connector IMAP-only record in Mailcow using its name or ID. Retry A and confirm the record count stays the same. Confirm C remains off.
+- Disable A and check that only its connector credential is removed while B remains connected. Disable B's domain and confirm immediate denial, retained individual approval and connector credential removal. Re-enable the domain with B selected and confirm C stays off.
+- Confirm that a failed operation gives a blocked or pending status and a safe retry. An ambiguous create stays blocked when Mailcow cannot identify the original attempt. A retry checks the existing ownership marker before making any further change. Use Mailcow to investigate missing, renamed, or unverifiable records.
+- Reopen settings in a new chat and verify state and host confirmation prompts. Verify ordinary mailbox login and mail delivery.
+
 ## About Laravel
 
 Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
