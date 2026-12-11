@@ -26,7 +26,7 @@ class AccessSettings
 
     public const string DOMAIN_ACCESS_NOTICE = 'Disabling a domain blocks access immediately and retains individual approvals. Choose previously approved mailboxes to reconnect when enabling a domain. New mailboxes require individual approval.';
 
-    public function __construct(private MailboxCredentials $credentials) {}
+    public function __construct(private MailboxCredentials $credentials, private SmtpMailboxCredentials $smtpCredentials) {}
 
     /** @return array<string, mixed> */
     public function domains(int $page, int $limit): array
@@ -34,7 +34,8 @@ class AccessSettings
         return DB::transaction(function () use ($page, $limit): array {
             $inventory = AppSetting::shared()->inventoryStatus();
             $domains = Domain::query()->withCount(['mailboxes as pending_revocations' => fn ($query) => $query
-                ->where('credential_state', Mailbox::CredentialRevoking)])
+                ->where(fn ($query) => $query->where('credential_state', Mailbox::CredentialRevoking)
+                    ->orWhere('smtp_credential_state', Mailbox::CredentialRevoking))])
                 ->orderBy('name')->simplePaginate($limit, ['*'], 'page', $page);
 
             return [
@@ -110,17 +111,21 @@ class AccessSettings
                 return $selected->mapWithKeys(fn (Mailbox $mailbox): array => [$mailbox->id => $mailbox->accessVersion()])->all();
             }
 
-            $domain->mailboxes()->whereNotNull('credential_marker')
-                ->where('credential_state', '!=', Mailbox::CredentialRevoking)
-                ->update([
-                    'credential_state' => Mailbox::CredentialRevoking,
-                    'credential_verified_at' => null,
-                    'credential_error' => null,
-                    'access_revision' => DB::raw('access_revision + 1'),
-                ]);
+            foreach (['imap', 'smtp'] as $protocol) {
+                $state = Mailbox::credentialField($protocol, 'state');
+                $domain->mailboxes()->whereNotNull(Mailbox::credentialField($protocol, 'marker'))
+                    ->where($state, '!=', Mailbox::CredentialRevoking)
+                    ->update([
+                        $state => Mailbox::CredentialRevoking,
+                        Mailbox::credentialField($protocol, 'verified_at') => null,
+                        Mailbox::credentialField($protocol, 'error') => null,
+                        'access_revision' => DB::raw('access_revision + 1'),
+                    ]);
+            }
 
-            return $domain->mailboxes()->where('credential_state', Mailbox::CredentialRevoking)
-                ->orderByRaw('credential_error is not null')->orderBy('id')
+            return $domain->mailboxes()->where(fn ($query) => $query->where('credential_state', Mailbox::CredentialRevoking)
+                ->orWhere('smtp_credential_state', Mailbox::CredentialRevoking))
+                ->orderByRaw('(credential_error is not null or smtp_credential_error is not null)')->orderBy('id')
                 ->limit(self::REVOCATION_BATCH_LIMIT)->pluck('access_revision', 'id')->all();
         });
 
@@ -135,7 +140,7 @@ class AccessSettings
                 if ($enabled) {
                     $this->credentials->connect($actor, $mailboxId, $mailboxRevision);
                 } else {
-                    $this->credentials->revoke($actor, $mailboxId);
+                    $this->revokeMailboxCredentials($actor, $mailboxId);
                 }
             } catch (AccessSettingsException) {
                 // The result below shows the latest state, including any pending revocation.
@@ -205,10 +210,54 @@ class AccessSettings
         if ($enabled) {
             $this->credentials->connect($actor, $id, $nextRevision);
         } else {
-            $this->credentials->revoke($actor, $id);
+            $this->revokeMailboxCredentials($actor, $id);
         }
 
         return ['mailbox' => $this->mailboxData(Mailbox::query()->with('domain')->findOrFail($id), AppSetting::shared())];
+    }
+
+    /** @return array{mailbox: array<string, mixed>} */
+    public function setMailboxSmtp(User $actor, int $id, bool $enabled, string $revision, bool $aclConfirmed): array
+    {
+        $nextRevision = DB::transaction(function () use ($actor, $id, $enabled, $revision, $aclConfirmed): string {
+            $settings = AppSetting::shared(lockForUpdate: true);
+            $mailbox = Mailbox::query()->with('domain')->find($id) ?? throw new AccessSettingsException('Mailbox not found.');
+            $this->checkRevision($mailbox->accessVersion(), $revision);
+
+            if ($enabled && (! $aclConfirmed || ! $mailbox->hasEffectiveAiAccess($settings))) {
+                throw new AccessSettingsException('Connect the mailbox for IMAP and confirm its Mailcow App Passwords permission before authorizing SMTP.');
+            }
+            if ($enabled && $mailbox->smtp_credential_state === Mailbox::CredentialRevoking) {
+                throw new AccessSettingsException('Complete the pending SMTP credential revocation before authorizing SMTP.');
+            }
+            if (! $enabled) {
+                $mailbox->requireCredentialRevocation('smtp');
+                if ($mailbox->smtp_credential_marker === null && $mailbox->smtp_credential_state === Mailbox::CredentialBlocked) {
+                    $mailbox->smtp_credential_state = Mailbox::CredentialNone;
+                    $mailbox->smtp_credential_error = null;
+                    $mailbox->access_revision++;
+                    $mailbox->save();
+                }
+            }
+
+            AccessAuditLog::record($actor, 'set_mailbox_smtp_access', 'mailbox', $id, null, $enabled);
+
+            return $mailbox->accessVersion();
+        });
+
+        if ($enabled) {
+            $this->smtpCredentials->connect($actor, $id, $nextRevision);
+        } else {
+            $this->smtpCredentials->revoke($actor, $id);
+        }
+
+        return ['mailbox' => $this->mailboxData(Mailbox::query()->with('domain')->findOrFail($id), AppSetting::shared())];
+    }
+
+    private function revokeMailboxCredentials(User $actor, int $id): void
+    {
+        $this->smtpCredentials->revoke($actor, $id);
+        $this->credentials->revoke($actor, $id);
     }
 
     /** @return array{notification_email: ?string} */
@@ -268,7 +317,8 @@ class AccessSettings
             'last_seen_at' => $domain->last_seen_at?->toISOString(),
             'revision' => $domain->access_revision,
             'pending_revocations' => $domain->pending_revocations ?? $domain->mailboxes()
-                ->where('credential_state', Mailbox::CredentialRevoking)->count(),
+                ->where(fn ($query) => $query->where('credential_state', Mailbox::CredentialRevoking)
+                    ->orWhere('smtp_credential_state', Mailbox::CredentialRevoking))->count(),
         ];
     }
 
@@ -290,6 +340,9 @@ class AccessSettings
             'credential_error' => $mailbox->credential_error,
             'verified_at' => $mailbox->credential_verified_at?->toISOString(),
             'revoked_at' => $mailbox->credential_revoked_at?->toISOString(),
+            'smtp_access' => $mailbox->hasApprovedSmtpAccess($settings),
+            'smtp_credential_status' => $mailbox->smtp_credential_state,
+            'smtp_credential_error' => $mailbox->smtp_credential_error,
             'source_active' => $mailbox->source_active,
             'present_on_server' => $mailbox->present_on_server,
             'last_seen_at' => $mailbox->last_seen_at?->toISOString(),

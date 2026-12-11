@@ -17,6 +17,10 @@ return [
     'mailcow' => [
         'url' => env('MAILCOW_API_URL'),
         'key' => env('MAILCOW_API_KEY'),
+        'smtp_port' => env('MAILCOW_SMTP_PORT', 587),
+        'sending_paused' => env('MAILCOW_SENDING_PAUSED', true),
+        'mailbox_hourly_send_limit' => env('MAILCOW_MAILBOX_HOURLY_SEND_LIMIT', 10),
+        'global_hourly_send_limit' => env('MAILCOW_GLOBAL_HOURLY_SEND_LIMIT', 40),
     ],
 
     'postmark' => [

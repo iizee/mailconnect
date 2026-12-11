@@ -31,10 +31,13 @@ class Mailbox extends Model
         'access_revision' => 0,
         'credential_version' => 0,
         'credential_state' => self::CredentialNone,
+        'smtp_credential_version' => 0,
+        'smtp_credential_state' => self::CredentialNone,
     ];
 
     protected $hidden = [
         'credential_marker', 'credential_remote_id', 'credential_source_created', 'credential_password',
+        'smtp_credential_marker', 'smtp_credential_remote_id', 'smtp_credential_source_created', 'smtp_credential_password',
     ];
 
     protected function casts(): array
@@ -51,6 +54,12 @@ class Mailbox extends Model
             'credential_protocols' => 'array',
             'credential_verified_at' => 'immutable_datetime',
             'credential_revoked_at' => 'immutable_datetime',
+            'smtp_credential_version' => 'integer',
+            'smtp_credential_remote_id' => 'integer',
+            'smtp_credential_password' => 'encrypted',
+            'smtp_credential_protocols' => 'array',
+            'smtp_credential_verified_at' => 'immutable_datetime',
+            'smtp_credential_revoked_at' => 'immutable_datetime',
         ];
     }
 
@@ -77,24 +86,49 @@ class Mailbox extends Model
 
     public function hasEffectiveAiAccess(?AppSetting $settings = null): bool
     {
-        return $this->hasLocalApproval()
-            && ($settings ?? AppSetting::shared())->hasUsableInventory()
-            && $this->credential_state === self::CredentialConnected
-            && $this->credential_verified_at !== null
-            && $this->credential_marker !== null
-            && $this->credential_remote_id !== null
-            && $this->credential_source_created === $this->source_created
-            && $this->getRawOriginal('credential_password') !== null
-            && $this->credential_protocols === ['imap'];
+        return $this->hasVerifiedCredential('imap', $settings ?? AppSetting::shared());
     }
 
-    public function requireCredentialRevocation(): void
+    public function hasApprovedSmtpAccess(AppSetting $settings): bool
     {
-        if ($this->credential_marker !== null && $this->credential_state !== self::CredentialRevoking) {
-            $this->credential_state = self::CredentialRevoking;
-            $this->credential_verified_at = null;
-            $this->credential_error = null;
+        return $this->hasEffectiveAiAccess($settings) && $this->hasVerifiedCredential('smtp', $settings);
+    }
+
+    public function hasVerifiedCredential(string $protocol, AppSetting $settings): bool
+    {
+        return $this->hasLocalApproval()
+            && $settings->hasUsableInventory()
+            && $this->{self::credentialField($protocol, 'state')} === self::CredentialConnected
+            && $this->{self::credentialField($protocol, 'verified_at')} !== null
+            && $this->{self::credentialField($protocol, 'marker')} !== null
+            && $this->{self::credentialField($protocol, 'remote_id')} !== null
+            && $this->{self::credentialField($protocol, 'source_created')} === $this->source_created
+            && $this->getRawOriginal(self::credentialField($protocol, 'password')) !== null
+            && $this->{self::credentialField($protocol, 'protocols')} === [$protocol];
+    }
+
+    public static function credentialField(string $protocol, string $column): string
+    {
+        return match ($protocol) {
+            'imap' => 'credential_'.$column,
+            'smtp' => 'smtp_credential_'.$column,
+        };
+    }
+
+    public function requireCredentialRevocation(?string $protocol = null): void
+    {
+        foreach ($protocol === null ? ['imap', 'smtp'] : [$protocol] as $name) {
+            $state = self::credentialField($name, 'state');
+            if ($this->{self::credentialField($name, 'marker')} === null || $this->{$state} === self::CredentialRevoking) {
+                continue;
+            }
+
+            $this->{$state} = self::CredentialRevoking;
+            $this->{self::credentialField($name, 'verified_at')} = null;
+            $this->{self::credentialField($name, 'error')} = null;
             $this->access_revision++;
+        }
+        if ($this->isDirty('access_revision')) {
             $this->save();
         }
     }

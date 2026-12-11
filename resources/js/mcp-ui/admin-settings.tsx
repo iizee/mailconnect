@@ -15,6 +15,7 @@ import logo from '../../../public/zaksys-mail-connect.svg?raw';
 import { ToolError, type CallTool, type Domain, type Inventory, type Mailbox } from './connection';
 
 const logoUrl = 'data:image/svg+xml,' + encodeURIComponent(logo);
+const releaseLabel = 'Phase 2.2.1';
 const limit = 100;
 const domainBatchLimit = 2;
 const refreshStatus = 'Refreshing Mailcow inventory…';
@@ -30,7 +31,8 @@ const syncTimeFormat = new Intl.DateTimeFormat(undefined, {
 
 type InventoryView = { domains: Domain[]; mailboxes: Mailbox[]; status: Inventory; notice: string };
 type Feedback = { message: string; error?: boolean };
-type AccessChange = { domain: Domain; enabled: boolean } | { mailbox: Mailbox; enabled: boolean; retryRevocation?: boolean };
+type MailboxChange = { mailbox: Mailbox; enabled: boolean; retryRevocation?: boolean; smtp?: boolean };
+type AccessChange = { domain: Domain; enabled: boolean } | MailboxChange;
 
 const credentialLabels: Record<Mailbox['credential_status'], string> = {
     none: 'No credential',
@@ -181,7 +183,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                     setInventory((current) => current && {
                         ...current,
                         status,
-                        mailboxes: current.mailboxes.map((mailbox) => ({ ...mailbox, effective_access: false })),
+                        mailboxes: current.mailboxes.map((mailbox) => ({ ...mailbox, effective_access: false, smtp_access: false })),
                     });
                 }
                 throw error;
@@ -221,28 +223,38 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                 ...current,
                 domains: current.domains.map((item) => item.id === domain.id ? result.domain : item),
                 mailboxes: current.mailboxes.map((item) => updated.get(item.id) ??
-                    (item.domain_id === domain.id && !result.domain.ai_enabled ? { ...item, effective_access: false } : item)),
+                    (item.domain_id === domain.id && !result.domain.ai_enabled ? { ...item, effective_access: false, smtp_access: false } : item)),
             });
             const pending = result.domain.pending_revocations;
             const connected = result.mailboxes.filter((mailbox) => mailbox.effective_access).length;
             const message = enabled
                 ? 'Domain access enabled. ' + (selected.length ? connected + ' of ' + selected.length + ' selected mailboxes connected.' : 'Individual approvals are ready for review.')
-                : 'Domain access disabled. ' + (pending ? pending + ' credential revocations still pending.' : 'Connector credentials cleared.');
+                : 'Domain access disabled. ' + (pending ? 'Revocation is still pending for ' + pending + (pending === 1 ? ' mailbox.' : ' mailboxes.') : 'Connector credentials cleared.');
             await recheck(tool, message);
         });
     }
 
-    function saveMailbox(mailbox: Mailbox, enabled: boolean, retryRevocation = false) {
-        return run(enabled ? 'Verifying mailbox access…' : 'Revoking mailbox access…', async (tool) => {
-            const result = await tool('set_mailbox_access', {
-                id: mailbox.id, enabled, revision: mailbox.revision,
-                acl_confirmed: aclConfirmed, retry_revocation: retryRevocation,
-            });
+    function saveMailbox({ mailbox, enabled, retryRevocation, smtp }: MailboxChange) {
+        const label = smtp
+            ? enabled ? 'Verifying SMTP access…' : 'Revoking SMTP access…'
+            : enabled ? 'Verifying mailbox access…' : 'Revoking mailbox access…';
+        const args = { id: mailbox.id, enabled, revision: mailbox.revision, acl_confirmed: aclConfirmed };
+        return run(label, async (tool) => {
+            const result = smtp
+                ? await tool('set_mailbox_smtp_access', args)
+                : await tool('set_mailbox_access', { ...args, retry_revocation: retryRevocation });
             setInventory((current) => current && {
                 ...current,
                 mailboxes: current.mailboxes.map((item) => item.id === mailbox.id ? result.mailbox : item),
             });
             const saved = result.mailbox;
+            if (smtp) {
+                const message = enabled
+                    ? saved.smtp_access ? 'Mailbox authorized for SMTP sending.' : 'SMTP sending remains blocked.'
+                    : saved.smtp_credential_status === 'revocation_pending' ? 'SMTP sending is blocked. Credential revocation is pending.' : 'SMTP credential cleared.';
+                await recheck(tool, message);
+                return;
+            }
             const message = enabled
                 ? saved.effective_access ? 'Mailbox connected for IMAP.' : 'Mailbox access remains blocked.'
                 : saved.credential_status === 'revocation_pending' ? 'Access is blocked. Credential revocation is pending.' : 'Connector credential cleared.';
@@ -253,7 +265,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
     async function saveAccess() {
         if (!change || !call || working.current) return;
         if ('domain' in change) await saveDomain(change.domain, change.enabled);
-        else await saveMailbox(change.mailbox, change.enabled, change.retryRevocation);
+        else await saveMailbox(change);
         setChange(undefined);
     }
 
@@ -278,6 +290,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
 
     const changingDomain = change && 'domain' in change ? change.domain : undefined;
     const changingMailbox = change && 'mailbox' in change ? change.mailbox : undefined;
+    const changingSmtp = change && 'mailbox' in change && change.smtp;
     const reconnectOptions = changingDomain && change?.enabled
         ? (groups?.find(({ domain }) => domain.id === changingDomain.id)?.mailboxes ?? []).filter((mailbox) =>
             mailbox.ai_enabled && available(mailbox) && mailbox.credential_status !== 'revocation_pending')
@@ -297,7 +310,10 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                 <div className="flex min-w-0 items-center gap-3">
                     <img src={logoUrl} alt="" className="size-10 shrink-0 rounded-lg bg-white p-1.5" />
                     <div className="min-w-0">
-                        <p className="text-sm font-medium text-brand-accent">Zaksys Mail Connect</p>
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                            <p className="text-sm font-medium text-brand-accent">Zaksys Mail Connect</p>
+                            <span className="text-xs text-white/80">{releaseLabel}</span>
+                        </div>
                         <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">Administration settings</h1>
                     </div>
                 </div>
@@ -392,7 +408,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                                             <h3 id={'domain-' + domain.id} className="font-semibold wrap-anywhere">{domain.name}</h3>
                                             <p className="text-xs text-muted-foreground">{sourceLabel(domain)} · {mailboxes.length} {mailboxes.length === 1 ? 'mailbox' : 'mailboxes'}</p>
                                             {domain.pending_revocations > 0 && (
-                                                <p className="text-xs text-muted-foreground">{domain.pending_revocations} pending {domain.pending_revocations === 1 ? 'revocation' : 'revocations'}</p>
+                                                <p className="text-xs text-muted-foreground">{domain.pending_revocations} {domain.pending_revocations === 1 ? 'mailbox has' : 'mailboxes have'} pending revocation</p>
                                             )}
                                         </div>
                                         <div className="flex flex-wrap items-center gap-3">
@@ -426,8 +442,14 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                                                             </Badge>
                                                             <span>{credentialLabels[mailbox.credential_status]}</span>
                                                             {mailbox.allowed_protocols.length > 0 && <span>{mailbox.allowed_protocols.map((protocol) => protocol.toUpperCase()).join(', ')}</span>}
+                                                            {(mailbox.effective_access || mailbox.smtp_credential_status !== 'none') && (
+                                                                <Badge variant="outline">
+                                                                    {mailbox.smtp_access ? 'SMTP authorized' : 'SMTP ' + credentialLabels[mailbox.smtp_credential_status].toLowerCase()}
+                                                                </Badge>
+                                                            )}
                                                         </div>
                                                         {mailbox.credential_error && <p className="mt-1 text-xs text-destructive wrap-anywhere">{mailbox.credential_error}</p>}
+                                                        {mailbox.smtp_credential_error && <p className="mt-1 text-xs text-destructive wrap-anywhere">{mailbox.smtp_credential_error}</p>}
                                                     </div>
                                                     <div className="flex flex-wrap items-center gap-2">
                                                         {mailbox.credential_status === 'revocation_pending' && (
@@ -442,6 +464,16 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                                                             <Button size="sm" disabled={!!busy || !canEnable || !available(mailbox) || !available(domain) || !domain.ai_enabled}
                                                                 onClick={() => confirmChange({ mailbox, enabled: true })}>
                                                                 {mailbox.credential_status === 'blocked' || mailbox.credential_status === 'provisioning' ? 'Retry authorization' : 'Authorize mailbox'}
+                                                            </Button>
+                                                        )}
+                                                        {mailbox.effective_access && !mailbox.smtp_access && mailbox.smtp_credential_status !== 'revocation_pending' && (
+                                                            <Button size="sm" variant="outline" disabled={!!busy || !canEnable} onClick={() => confirmChange({ mailbox, enabled: true, smtp: true })}>
+                                                                {mailbox.smtp_credential_status === 'none' ? 'Authorize SMTP' : 'Retry SMTP authorization'}
+                                                            </Button>
+                                                        )}
+                                                        {mailbox.smtp_credential_status !== 'none' && (
+                                                            <Button size="sm" variant="outline" disabled={!!busy} onClick={() => confirmChange({ mailbox, enabled: false, smtp: true })}>
+                                                                {mailbox.smtp_credential_status === 'revocation_pending' ? 'Retry SMTP revocation' : 'Disable SMTP'}
                                                             </Button>
                                                         )}
                                                     </div>
@@ -488,11 +520,17 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                         <DialogHeader>
                             <ShieldCheck className="size-5 text-muted-foreground" aria-hidden="true" />
                             <DialogTitle className="wrap-anywhere">
-                                {change.enabled ? (changingDomain ? 'Enable ' : 'Authorize ') : 'mailbox' in change && change.retryRevocation ? 'Retry revocation for ' : 'Disable '}
+                                {changingSmtp
+                                    ? change.enabled ? 'Authorize SMTP for ' : 'Revoke SMTP for '
+                                    : change.enabled ? (changingDomain ? 'Enable ' : 'Authorize ') : 'mailbox' in change && change.retryRevocation ? 'Retry revocation for ' : 'Disable '}
                                 {changingDomain?.name ?? changingMailbox?.email}?
                             </DialogTitle>
                             <DialogDescription>
-                                {change.enabled
+                                {changingSmtp
+                                    ? change.enabled
+                                        ? 'Create and verify a separate SMTP-only app password for sending from this mailbox.'
+                                        : 'Stop SMTP sending for this mailbox and revoke its SMTP app password.'
+                                    : change.enabled
                                     ? changingDomain
                                         ? 'Select up to ' + domainBatchLimit + ' displayed, previously approved mailboxes to reconnect now. Remaining mailboxes can be authorized individually.'
                                         : 'Create or verify an IMAP-only app password for this mailbox.'
@@ -530,7 +568,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                             <DialogClose asChild><Button variant="outline" disabled={!!busy}>Cancel</Button></DialogClose>
                             <Button type="button" aria-busy={!!busy} disabled={!!busy || (needsAcl && !aclConfirmed)} onClick={saveAccess}>
                                 {busy && <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />}
-                                {busy || (change.enabled
+                                {busy || (changingSmtp ? change.enabled ? 'Authorize SMTP' : 'Revoke SMTP' : change.enabled
                                     ? changingDomain ? 'Enable domain' : 'Authorize mailbox'
                                     : changingDomain?.ai_enabled === false || ('mailbox' in change && change.retryRevocation)
                                         ? 'Retry revocation' : changingDomain ? 'Disable domain' : 'Disable mailbox')}

@@ -127,13 +127,15 @@ class MailcowService
         return parse_url($this->configuration()[0], PHP_URL_HOST);
     }
 
-    /** @return array{id: int, imap_only: bool}|null */
+    /** @return array{id: int, protocol_only: bool}|null */
     public function findAppPassword(
         string $mailbox,
         string $marker,
         ?int $knownId,
         #[SensitiveParameter] ?string $password,
+        string $protocol,
     ): ?array {
+        $protocolFlag = $this->appPasswordProtocolFlag($protocol);
         $rows = $this->credentialRequest('get/app-passwd/all/'.rawurlencode($mailbox));
         if ($rows instanceof stdClass && get_object_vars($rows) === []) {
             return null;
@@ -156,12 +158,12 @@ class MailcowService
                 throw new MailcowCredentialException('Mailcow app-password ownership could not be confirmed. Review the record in Mailcow.');
             }
 
-            $imapOnly = in_array($row->active ?? null, [1, '1', true], true);
+            $protocolOnly = in_array($row->active ?? null, [1, '1', true], true);
             foreach (self::PROTOCOL_FLAGS as $flag) {
-                $expected = $flag === 'imap_access';
-                $imapOnly = $imapOnly && in_array($row->{$flag} ?? null, [(int) $expected, (string) (int) $expected, $expected], true);
+                $expected = $flag === $protocolFlag;
+                $protocolOnly = $protocolOnly && in_array($row->{$flag} ?? null, [(int) $expected, (string) (int) $expected, $expected], true);
             }
-            $found = ['id' => $id, 'imap_only' => $imapOnly];
+            $found = ['id' => $id, 'protocol_only' => $protocolOnly];
         }
 
         return $found;
@@ -175,16 +177,24 @@ class MailcowService
             && password_verify($password, preg_replace('/^\{[A-Z0-9-]+\}/i', '', $hash));
     }
 
-    public function createImapAppPassword(string $mailbox, string $marker, #[SensitiveParameter] string $password): void
+    public function createAppPassword(string $mailbox, string $marker, #[SensitiveParameter] string $password, string $protocol): void
     {
         $this->checkWrite($this->credentialRequest('add/app-passwd', [
             'username' => $mailbox,
             'app_name' => $marker,
             'app_passwd' => $password,
             'app_passwd2' => $password,
-            'protocols' => ['imap_access'],
+            'protocols' => [$this->appPasswordProtocolFlag($protocol)],
             'active' => '1',
         ]), 'app_passwd_added');
+    }
+
+    private function appPasswordProtocolFlag(string $protocol): string
+    {
+        return match ($protocol) {
+            'imap' => 'imap_access',
+            'smtp' => 'smtp_access',
+        };
     }
 
     public function deleteAppPassword(int $id): void

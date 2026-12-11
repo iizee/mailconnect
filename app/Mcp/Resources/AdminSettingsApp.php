@@ -14,7 +14,7 @@ use Laravel\Mcp\Server\Ui\AppMeta;
 #[Description('Manage mailbox approvals and shared settings inside ChatGPT.')]
 class AdminSettingsApp extends AppResource
 {
-    public const URI = 'ui://zaksys/admin-settings-v2.html';
+    public const URI = 'ui://zaksys/admin-settings-v3.html';
 
     protected string $uri = self::URI;
 
@@ -25,10 +25,15 @@ class AdminSettingsApp extends AppResource
 
     public function handle(Request $request): Response
     {
-        return Response::view('mcp.admin-settings-app', [
+        return Response::view($this->viewName(), [
             'title' => $this->title(),
             'styles' => Vite::content('resources/css/app.css', 'build-mcp'),
             'script' => str_ireplace('</script', '<\\/script', Vite::content('resources/js/mcp-ui/main.tsx', 'build-mcp')),
         ]);
+    }
+
+    protected function viewName(): string
+    {
+        return 'mcp.admin-settings-app';
     }
 }

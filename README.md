@@ -65,6 +65,25 @@ Confirm permission for live app-password writes before testing with two designat
 - Confirm that a failed operation gives a blocked or pending status and a safe retry. An ambiguous create stays blocked when Mailcow cannot identify the original attempt. A retry checks the existing ownership marker before making any further change. Use Mailcow to investigate missing, renamed, or unverifiable records.
 - Reopen settings in a new chat and verify state and host confirmation prompts. Verify ordinary mailbox login and mail delivery.
 
+## Phase 2.2 interactive sending status
+
+Authorize SMTP separately in the mailbox’s administration settings. The connector provisions a second app password restricted to SMTP and verifies authentication over required STARTTLS on port 587 by default. Disabling SMTP revokes that credential. Disabling the mailbox or its domain revokes both connector credentials. The Mailcow API URL supplies the hostname for SMTP certificate verification. [Mailcow client configuration](https://docs.mailcow.email/client/client-manual/#email)
+
+Run `php artisan migrate --no-interaction` and `npm run build` for the manual update. Refresh the MCP connector’s tools and action permissions. `MAILCOW_SENDING_PAUSED` defaults to `true`. Set it to `false` when ready for controlled manual tests. `MAILCOW_SMTP_PORT` defaults to `587` and accepts a STARTTLS submission port. The hourly caps default to 10 submissions per mailbox and 40 across the application, configurable with `MAILCOW_MAILBOX_HOURLY_SEND_LIMIT` and `MAILCOW_GLOBAL_HOURLY_SEND_LIMIT`. Each message can have up to five explicit recipients.
+
+ChatGPT prepares the exact sender, recipients, subject, and plain-text body. The user selects **Confirm and send** in the preview and completes any ChatGPT write prompt. The app receives a short-lived confirmation value in widget-only metadata. The server checks that value, the authenticated administrator, the saved payload, and current mailbox authorization before submitting. ChatGPT does not provide the backend with an independently verifiable signature for the click or approval. Keep host write prompts enabled. [MCP tool result metadata](https://developers.openai.com/plugins/build/mcp-server#return-useful-results-without-ui)
+
+Drafts expire after ten minutes. A new preview supersedes the administrator’s previous unsent preview. Claimed, superseded, and expired drafts have their encrypted payload removed. Canceling in the widget sends nothing, and its unclaimed draft expires normally. Subsequent preparation and confirmation requests clear expired drafts and activity older than 30 days. Use `php artisan mailcow:purge-email-drafts --no-interaction` for cleanup on demand.
+
+Mailcow’s acceptance means it queued the message for delivery. Verify arrival in the controlled recipient inbox. An uncertain result keeps its correlation ID and cannot be submitted again. Check delivery before preparing a replacement. The connector uses SMTP submission and creates no IMAP Sent copy.
+
+| Gate | Status and evidence |
+| --- | --- |
+| Automated coverage | `php artisan test --compact` passed 87 tests and 1,098 assertions. Tests use isolated SQLite, fake Mailcow responses, and scripted SMTP exchanges. Typecheck, production build, Pint, and a MySQL migration dry run passed. A headless browser test with a simulated MCP host verified cancellation, missing confirmation metadata, and a single submission from the reviewed preview. |
+| Manual ChatGPT and live SMTP | Pending developer update and controlled test addresses. Verify host prompts, exact previews, and delivery from the two test domains. |
+
+For live acceptance, use designated mailboxes A and B on different domains, a disabled mailbox C, and a controlled recipient R. Verify a confirmed email from each authorized mailbox and inspect its received From header. Confirm that C and a spoofed address are rejected. Prepare from A, disable A, and check that confirmation is rejected. Cancel a preview and verify nothing arrives. Change the draft and confirm that the old preview is unusable. Reuse an action reference and verify at most one delivery. Check failed and uncertain attempts in a controlled test setup.
+
 ## About Laravel
 
 Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:

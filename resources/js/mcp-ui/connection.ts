@@ -14,7 +14,14 @@ export type Mailbox = Source & {
     credential_status: 'none' | 'pending_authorization' | 'provisioning' | 'connected' | 'blocked' | 'revocation_pending';
     allowed_protocols: string[];
     credential_error: string | null;
+    smtp_access: boolean;
+    smtp_credential_status: Exclude<Mailbox['credential_status'], 'pending_authorization'>;
+    smtp_credential_error: string | null;
 };
+
+export type EmailPreview = { action_reference: string; expires_at: string; from: string; to: string[]; subject: string; body: string };
+export type EmailReview = { preview: EmailPreview; confirmation: string };
+export type EmailSubmission = { correlation_id: string; status: 'sent' | 'failed' | 'sending' | 'unknown'; message: string };
 
 type Page = { next_page: number | null; inventory: Inventory };
 type Pagination = { page: number; limit: number };
@@ -31,6 +38,8 @@ type Tools = {
     refresh_mailcow_inventory: [Record<string, never>, InventorySummary];
     set_domain_access: [Approval & { revision: number; reconnect?: Pick<Mailbox, 'id' | 'revision'>[] }, { domain: Domain; mailboxes: Mailbox[] }];
     set_mailbox_access: [Approval & { revision: string; retry_revocation?: boolean }, { mailbox: Mailbox }];
+    set_mailbox_smtp_access: [Approval & { revision: string }, { mailbox: Mailbox }];
+    send_prepared_email: [{ action_reference: string; confirmation: string }, EmailSubmission];
     update_global_settings: [Settings, Settings];
 };
 
@@ -129,6 +138,25 @@ export async function connectHost(ready: (call: CallTool) => void, receiveProfil
         app.onToolResult((result) => {
             const profile = result.structuredContent as Partial<Profile> | undefined;
             if (!result.isError && typeof profile?.displayName === 'string') receiveProfile(profile.displayName);
+        });
+        ready(bindTool((name, args) => app.callServerTool({ name, arguments: args }), true));
+        app.autoResize();
+    });
+}
+
+export async function connectEmailReview(ready: (call: CallTool) => void, receiveReview: (review: EmailReview | null) => void): Promise<void> {
+    await window.createMcpApp((app) => {
+        app.onToolResult((result) => {
+            const preview = result.structuredContent as Partial<EmailPreview> | undefined;
+            if (typeof preview?.action_reference !== 'string') return;
+
+            const confirmation = result._meta?.confirmation;
+            const valid = !result.isError && typeof confirmation === 'string' && /^[a-f0-9]{64}$/.test(confirmation)
+                && typeof preview.expires_at === 'string' && Number.isFinite(Date.parse(preview.expires_at))
+                && typeof preview.from === 'string' && Array.isArray(preview.to) && preview.to.length > 0
+                && preview.to.every((address) => typeof address === 'string')
+                && typeof preview.subject === 'string' && typeof preview.body === 'string';
+            receiveReview(valid ? { preview: preview as EmailPreview, confirmation } : null);
         });
         ready(bindTool((name, args) => app.callServerTool({ name, arguments: args }), true));
         app.autoResize();

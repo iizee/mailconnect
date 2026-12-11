@@ -1,5 +1,6 @@
 ﻿import { createRoot } from 'react-dom/client';
 import { AdminSettings } from './admin-settings';
+import { EmailConfirmation } from './email-confirmation';
 import { connectHost, connectPreview, type CallTool } from './connection';
 
 const container = document.getElementById('mcp-ui');
@@ -8,7 +9,9 @@ if (container) {
     const root = createRoot(container);
     const { previewTool, csrfToken } = container.dataset;
 
-    if (previewTool && csrfToken) {
+    if (container.hasAttribute('data-email-confirmation')) {
+        root.render(<EmailConfirmation />);
+    } else if (previewTool && csrfToken) {
         const theme = window.matchMedia('(prefers-color-scheme: dark)');
         const applyTheme = () => {
             document.documentElement.dataset.theme = theme.matches ? 'dark' : 'light';

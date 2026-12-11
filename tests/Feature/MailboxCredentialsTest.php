@@ -7,6 +7,7 @@ use App\Models\Mailbox;
 use App\Models\User;
 use App\Services\AccessSettings;
 use App\Services\ImapAuthentication;
+use App\Services\MailboxSmtp;
 use App\Services\MailcowInventory;
 use App\Services\MailcowService;
 use Illuminate\Database\QueryException;
@@ -57,8 +58,9 @@ function fakeCredentialMailcow(array &$state, ?Closure $onCreate = null, ?Closur
         }
         if ($path === '/api/v1/add/app-passwd') {
             $requestData = $request->data();
+            $smtp = str_starts_with($requestData['app_name'], 'zaksys-connect-smtp-');
             expect($request->method())->toBe('POST')
-                ->and($requestData['protocols'])->toBe(['imap_access'])
+                ->and($requestData['protocols'])->toBe([$smtp ? 'smtp_access' : 'imap_access'])
                 ->and($requestData['app_passwd'])->toBe($requestData['app_passwd2'])
                 ->and(strlen($requestData['app_passwd']))->toBe(48);
             if ($onCreate !== null && ($response = $onCreate($request, $state)) !== null) {
@@ -74,8 +76,8 @@ function fakeCredentialMailcow(array &$state, ?Closure $onCreate = null, ?Closur
                 'mailbox' => $requestData['username'],
                 'password' => '{BLF-CRYPT}'.password_hash($requestData['app_passwd'], PASSWORD_BCRYPT, ['cost' => 4]),
                 'active' => '1',
-                'imap_access' => '1',
-                'smtp_access' => ($state['wide'] ?? false) ? '1' : '0',
+                'imap_access' => $smtp ? '0' : '1',
+                'smtp_access' => $smtp || ($state['wide'] ?? false) ? '1' : '0',
                 'dav_access' => '0',
                 'pop3_access' => '0',
                 'sieve_access' => '0',
@@ -103,6 +105,39 @@ function fakeCredentialMailcow(array &$state, ?Closure $onCreate = null, ?Closur
         throw new LogicException('Unexpected Mailcow path');
     });
 }
+
+test('SMTP authorization uses a separate credential and mailbox and domain revocation respect ownership', function () {
+    $state = ['rows' => [99 => ['id' => '99', 'name' => 'user-mail-client', 'mailbox' => $this->mailbox->email]]];
+    fakeCredentialMailcow($state);
+    $this->mock(ImapAuthentication::class)->shouldReceive('verify')->twice();
+    $transport = $this->mock(MailboxSmtp::class);
+    $transport->shouldReceive('verify')->times(3);
+    $transport->shouldNotReceive('submit');
+    $settings = app(AccessSettings::class);
+    $otherDomain = Domain::factory()->create(['name' => 'other.example.test', 'ai_enabled' => true]);
+    $other = Mailbox::factory()->for($otherDomain)->create();
+    $smtp = fn (Mailbox $mailbox, bool $enabled): array => $settings
+        ->setMailboxSmtp($this->admin, $mailbox->id, $enabled, $mailbox->fresh()->accessVersion(), $enabled)['mailbox'];
+
+    expect(fn () => $smtp($this->mailbox, true))->toThrow(AccessSettingsException::class, 'Connect the mailbox');
+    expect(mailboxApproval($settings, $this->admin, $this->mailbox)['smtp_access'])->toBeFalse();
+    mailboxApproval($settings, $this->admin, $other);
+    expect($smtp($this->mailbox, true))->toMatchArray(['effective_access' => true, 'smtp_access' => true]);
+    expect($smtp($other, true)['smtp_access'])->toBeTrue();
+    $current = $this->mailbox->fresh();
+    expect($current->smtp_credential_password)->not->toBe($current->credential_password)
+        ->and($current->getRawOriginal('smtp_credential_password'))->not->toBe($current->smtp_credential_password)
+        ->and($current->toJson())->not->toContain($current->smtp_credential_password, $current->smtp_credential_marker);
+
+    expect($smtp($this->mailbox, false))->toMatchArray(['effective_access' => true, 'smtp_access' => false]);
+    expect($state['rows'])->toHaveCount(4);
+    $smtp($this->mailbox, true);
+    $result = $settings->setDomain($this->admin, $this->domain->id, false, $this->domain->access_revision);
+
+    expect($result['mailboxes'][0])->toMatchArray(['effective_access' => false, 'smtp_access' => false, 'smtp_credential_status' => 'none'])
+        ->and($other->fresh()->hasApprovedSmtpAccess(AppSetting::shared()))->toBeTrue()
+        ->and(array_keys($state['rows']))->toBe([99, 22, 24]);
+});
 
 test('explicit mailbox authorization verifies and encrypts one connector password and revokes it independently', function () {
     $state = ['rows' => [99 => ['id' => '99', 'name' => 'personal', 'mailbox' => $this->mailbox->email, 'password' => 'private-hash']]];

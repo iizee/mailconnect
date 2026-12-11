@@ -9,6 +9,7 @@ use App\Mcp\Tools\ListMailboxes;
 use App\Mcp\Tools\RefreshMailcowInventory;
 use App\Mcp\Tools\SetDomainAccess;
 use App\Mcp\Tools\SetMailboxAccess;
+use App\Mcp\Tools\SetMailboxSmtpAccess;
 use App\Mcp\Tools\UpdateGlobalSettings;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -48,6 +49,7 @@ class AdminPreviewController extends Controller
             'refresh_mailcow_inventory' => RefreshMailcowInventory::class,
             'set_domain_access' => SetDomainAccess::class,
             'set_mailbox_access' => SetMailboxAccess::class,
+            'set_mailbox_smtp_access' => SetMailboxSmtpAccess::class,
             'update_global_settings' => UpdateGlobalSettings::class,
             default => abort(404),
         };

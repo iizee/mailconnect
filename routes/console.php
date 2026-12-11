@@ -1,6 +1,7 @@
 <?php
 
 use App\Models\User;
+use App\Services\InteractiveEmail;
 use App\Services\MailcowInventory;
 use Illuminate\Console\Command;
 use Illuminate\Foundation\Inspiring;
@@ -12,6 +13,12 @@ use Laravel\Passport\Passport;
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
+
+Artisan::command('mailcow:purge-email-drafts', function (InteractiveEmail $email): int {
+    $this->info('Expired email drafts cleared: '.$email->purgeExpiredDrafts());
+
+    return Command::SUCCESS;
+})->purpose('Clear expired interactive email drafts on demand');
 
 Artisan::command('mailcow:sync {admin : Active application administrator email for audit attribution}', function (string $admin, MailcowInventory $inventory): int {
     $actor = User::query()->where('email', trim($admin))->first();

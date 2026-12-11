@@ -17,26 +17,43 @@ use Illuminate\Support\Str;
 
 class MailboxCredentials
 {
+    protected const string Protocol = 'imap';
+
     public function __construct(private MailcowService $mailcow, private ImapAuthentication $imap) {}
+
+    private function field(string $column): string
+    {
+        return Mailbox::credentialField(static::Protocol, $column);
+    }
+
+    protected function approvalAllowsProvisioning(Mailbox $mailbox, AppSetting $settings): bool
+    {
+        return $mailbox->hasLocalApproval() && $settings->hasUsableInventory();
+    }
+
+    protected function verify(string $host, Mailbox $mailbox): void
+    {
+        $this->imap->verify($host, $mailbox->email, $mailbox->credential_password);
+    }
 
     public function connect(User $actor, int $id, string $revision): void
     {
         $this->withLock($actor, $id, function () use ($actor, $id, $revision): void {
             $mailbox = Mailbox::query()->with('domain')->findOrFail($id);
-            if ($mailbox->accessVersion() !== $revision || ! $mailbox->hasLocalApproval()
-                || ! AppSetting::shared()->hasUsableInventory()) {
+            $settings = AppSetting::shared();
+            if ($mailbox->accessVersion() !== $revision || ! $this->approvalAllowsProvisioning($mailbox, $settings)) {
                 throw new AccessSettingsException('Mailbox access changed. Reload settings before retrying.');
             }
-            if ($mailbox->hasEffectiveAiAccess() || $mailbox->credential_state === Mailbox::CredentialRevoking) {
+            if ($mailbox->hasVerifiedCredential(static::Protocol, $settings) || $mailbox->{$this->field('state')} === Mailbox::CredentialRevoking) {
                 return;
             }
 
             try {
                 $host = $this->mailcow->verifySource($mailbox->email, $mailbox->domain->name, $mailbox->source_created);
-                if ($mailbox->credential_marker === null) {
+                if ($mailbox->{$this->field('marker')} === null) {
                     $mailbox = $this->startProvisioning($actor, $mailbox, $revision);
                     try {
-                        $this->mailcow->createImapAppPassword($mailbox->email, $mailbox->credential_marker, $mailbox->credential_password);
+                        $this->mailcow->createAppPassword($mailbox->email, $mailbox->{$this->field('marker')}, $mailbox->{$this->field('password')}, static::Protocol);
                     } catch (MailcowCredentialException $exception) {
                         if ($exception->definitelyRejected) {
                             $this->recordFailure($actor, $id, $exception->getMessage(), discardAttempt: true);
@@ -54,21 +71,21 @@ class MailboxCredentials
                 }
 
                 $mailbox = $this->update($id, function (Mailbox $current, AppSetting $settings) use ($owned): void {
-                    $current->credential_remote_id = $owned['id'];
-                    $current->credential_protocols = $owned['imap_only'] ? ['imap'] : null;
-                    if (! $current->hasLocalApproval() || ! $settings->hasUsableInventory()) {
-                        $current->requireCredentialRevocation();
+                    $current->{$this->field('remote_id')} = $owned['id'];
+                    $current->{$this->field('protocols')} = $owned['protocol_only'] ? [static::Protocol] : null;
+                    if (! $this->approvalAllowsProvisioning($current, $settings)) {
+                        $current->requireCredentialRevocation(static::Protocol);
                     }
                     $current->save();
                 });
 
-                if ($mailbox->credential_state === Mailbox::CredentialRevoking) {
+                if ($mailbox->{$this->field('state')} === Mailbox::CredentialRevoking) {
                     $this->revokeLocked($actor, $id);
 
                     return;
                 }
-                if (! $owned['imap_only']) {
-                    $error = 'Mailcow did not confirm the active IMAP-only restriction.';
+                if (! $owned['protocol_only']) {
+                    $error = 'Mailcow did not confirm the active '.strtoupper(static::Protocol).'-only restriction.';
                     $this->update($id, function (Mailbox $current) use ($actor, $error): void {
                         $this->saveState($actor, $current, Mailbox::CredentialRevoking, $error);
                     });
@@ -77,19 +94,19 @@ class MailboxCredentials
                     return;
                 }
 
-                $this->imap->verify($host, $mailbox->email, $mailbox->credential_password);
+                $this->verify($host, $mailbox);
                 $mailbox = $this->update($id, function (Mailbox $current, AppSetting $settings) use ($actor): void {
-                    if ($current->credential_state === Mailbox::CredentialRevoking
-                        || ! $current->hasLocalApproval() || ! $settings->hasUsableInventory()) {
-                        $current->requireCredentialRevocation();
+                    if ($current->{$this->field('state')} === Mailbox::CredentialRevoking
+                        || ! $this->approvalAllowsProvisioning($current, $settings)) {
+                        $current->requireCredentialRevocation(static::Protocol);
 
                         return;
                     }
 
-                    $current->credential_verified_at = now();
+                    $current->{$this->field('verified_at')} = now();
                     $this->saveState($actor, $current, Mailbox::CredentialConnected);
                 });
-                if ($mailbox->credential_state === Mailbox::CredentialRevoking) {
+                if ($mailbox->{$this->field('state')} === Mailbox::CredentialRevoking) {
                     $this->revokeLocked($actor, $id);
                 }
             } catch (MailcowCredentialException $exception) {
@@ -106,7 +123,7 @@ class MailboxCredentials
     private function revokeLocked(User $actor, int $id, ?string $provisioningError = null): void
     {
         $mailbox = Mailbox::query()->findOrFail($id);
-        if ($mailbox->credential_state !== Mailbox::CredentialRevoking) {
+        if ($mailbox->{$this->field('state')} !== Mailbox::CredentialRevoking) {
             return;
         }
 
@@ -114,7 +131,7 @@ class MailboxCredentials
             $owned = $this->lookup($mailbox);
             if ($owned !== null) {
                 $mailbox = $this->update($id, function (Mailbox $current) use ($owned): void {
-                    $current->credential_remote_id = $owned['id'];
+                    $current->{$this->field('remote_id')} = $owned['id'];
                     $current->save();
                 });
 
@@ -126,7 +143,7 @@ class MailboxCredentials
                     }
                     $this->checkRevokedSource($mailbox);
                 }
-            } elseif ($mailbox->credential_remote_id === null) {
+            } elseif ($mailbox->{$this->field('remote_id')} === null) {
                 throw new MailcowCredentialException('An earlier create may still have reached Mailcow. Retry the lookup or review the attempt in Mailcow.');
             } else {
                 $this->checkRevokedSource($mailbox);
@@ -134,7 +151,7 @@ class MailboxCredentials
 
             $this->update($id, function (Mailbox $current) use ($actor, $provisioningError): void {
                 $this->clearCredential($current);
-                $current->credential_revoked_at = now();
+                $current->{$this->field('revoked_at')} = now();
                 $state = $provisioningError !== null ? Mailbox::CredentialBlocked : Mailbox::CredentialNone;
                 $this->saveState($actor, $current, $state, $provisioningError);
             });
@@ -146,7 +163,7 @@ class MailboxCredentials
     private function checkRevokedSource(Mailbox $mailbox): void
     {
         try {
-            $this->mailcow->verifySource($mailbox->email, $mailbox->domain->name, $mailbox->credential_source_created);
+            $this->mailcow->verifySource($mailbox->email, $mailbox->domain->name, $mailbox->{$this->field('source_created')});
         } catch (MailcowCredentialException) {
             throw new MailcowCredentialException('Could not verify removal for the original mailbox. Review the pending revocation in Mailcow.');
         }
@@ -154,42 +171,43 @@ class MailboxCredentials
 
     private function startProvisioning(User $actor, Mailbox $mailbox, string $revision): Mailbox
     {
-        $marker = 'zaksys-connect-'.bin2hex(random_bytes(16));
+        $marker = (static::Protocol === 'smtp' ? 'zaksys-connect-smtp-' : 'zaksys-connect-').bin2hex(random_bytes(16));
         $password = Str::password(48, spaces: false);
-        if ($this->mailcow->findAppPassword($mailbox->email, $marker, null, $password) !== null) {
+        if ($this->mailcow->findAppPassword($mailbox->email, $marker, null, $password, static::Protocol) !== null) {
             throw new MailcowCredentialException('A connector identifier is already in use. Retry provisioning.');
         }
 
         return $this->update($mailbox->id, function (Mailbox $current, AppSetting $settings) use ($actor, $revision, $marker, $password): void {
-            if ($current->accessVersion() !== $revision || ! $current->hasLocalApproval()
-                || ! $settings->hasUsableInventory() || $current->credential_marker !== null) {
+            if ($current->accessVersion() !== $revision || ! $this->approvalAllowsProvisioning($current, $settings)
+                || $current->{$this->field('marker')} !== null) {
                 throw new AccessSettingsException('Mailbox access changed. Reload settings before retrying.');
             }
 
-            $current->credential_version++;
-            $current->credential_marker = $marker;
-            $current->credential_source_created = $current->source_created;
-            $current->credential_password = $password;
-            $current->credential_revoked_at = null;
+            $current->{$this->field('version')}++;
+            $current->{$this->field('marker')} = $marker;
+            $current->{$this->field('source_created')} = $current->source_created;
+            $current->{$this->field('password')} = $password;
+            $current->{$this->field('revoked_at')} = null;
             $this->saveState($actor, $current, Mailbox::CredentialProvisioning);
         });
     }
 
-    /** @return array{id: int, imap_only: bool}|null */
+    /** @return array{id: int, protocol_only: bool}|null */
     private function lookup(Mailbox $mailbox): ?array
     {
         return $this->mailcow->findAppPassword(
             $mailbox->email,
-            $mailbox->credential_marker,
-            $mailbox->credential_remote_id,
-            $mailbox->credential_remote_id === null ? $mailbox->credential_password : null,
+            $mailbox->{$this->field('marker')},
+            $mailbox->{$this->field('remote_id')},
+            $mailbox->{$this->field('remote_id')} === null ? $mailbox->{$this->field('password')} : null,
+            static::Protocol,
         );
     }
 
     private function recordFailure(User $actor, int $id, string $message, bool $discardAttempt = false): void
     {
         $this->update($id, function (Mailbox $mailbox) use ($actor, $message, $discardAttempt): void {
-            $state = $mailbox->credential_state === Mailbox::CredentialRevoking
+            $state = $mailbox->{$this->field('state')} === Mailbox::CredentialRevoking
                 ? Mailbox::CredentialRevoking
                 : Mailbox::CredentialBlocked;
             if ($discardAttempt) {
@@ -206,22 +224,23 @@ class MailboxCredentials
 
     private function clearCredential(Mailbox $mailbox): void
     {
-        $mailbox->credential_marker = null;
-        $mailbox->credential_remote_id = null;
-        $mailbox->credential_source_created = null;
-        $mailbox->credential_password = null;
-        $mailbox->credential_protocols = null;
-        $mailbox->credential_verified_at = null;
+        $mailbox->{$this->field('marker')} = null;
+        $mailbox->{$this->field('remote_id')} = null;
+        $mailbox->{$this->field('source_created')} = null;
+        $mailbox->{$this->field('password')} = null;
+        $mailbox->{$this->field('protocols')} = null;
+        $mailbox->{$this->field('verified_at')} = null;
     }
 
     private function saveState(User $actor, Mailbox $mailbox, string $state, ?string $error = null): void
     {
-        $previous = $mailbox->credential_state;
-        $mailbox->credential_state = $state;
-        $mailbox->credential_error = $error;
+        $previous = $mailbox->{$this->field('state')};
+        $mailbox->{$this->field('state')} = $state;
+        $mailbox->{$this->field('error')} = $error;
         $mailbox->access_revision++;
         $mailbox->save();
-        AccessAuditLog::record($actor, 'mailbox_credential_result', 'mailbox', $mailbox->id, $previous, $error ?? $state);
+        $action = static::Protocol === 'smtp' ? 'smtp_credential_result' : 'mailbox_credential_result';
+        AccessAuditLog::record($actor, $action, 'mailbox', $mailbox->id, $previous, $error ?? $state);
     }
 
     /** @param Closure(Mailbox, AppSetting): void $change */
