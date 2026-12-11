@@ -1,5 +1,5 @@
 ﻿import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Inbox, RefreshCw, Search, Settings2, ShieldCheck } from 'lucide-react';
+import { Inbox, LoaderCircle, RefreshCw, Search, Settings2, ShieldCheck } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -106,6 +106,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
     const [aclConfirmed, setAclConfirmed] = useState(false);
     const [reconnect, setReconnect] = useState<number[]>([]);
     const accessControl = useRef<HTMLElement | null>(null);
+    const mailboxAccessHeading = useRef<HTMLHeadingElement>(null);
     const generalSettingsHeading = useRef<HTMLHeadingElement>(null);
     const working = useRef(false);
 
@@ -210,7 +211,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
 
     function saveDomain(domain: Domain, enabled: boolean) {
         const selected = reconnectOptions.filter(({ id }) => reconnect.includes(id));
-        void run(enabled ? 'Updating domain access…' : 'Revoking domain credentials…', async (tool) => {
+        return run(enabled ? 'Enabling domain…' : 'Revoking domain credentials…', async (tool) => {
             const result = await tool('set_domain_access', {
                 id: domain.id, enabled, revision: domain.revision, acl_confirmed: aclConfirmed,
                 reconnect: selected.map(({ id, revision }) => ({ id, revision })),
@@ -232,7 +233,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
     }
 
     function saveMailbox(mailbox: Mailbox, enabled: boolean, retryRevocation = false) {
-        void run(enabled ? 'Verifying mailbox access…' : 'Revoking mailbox access…', async (tool) => {
+        return run(enabled ? 'Verifying mailbox access…' : 'Revoking mailbox access…', async (tool) => {
             const result = await tool('set_mailbox_access', {
                 id: mailbox.id, enabled, revision: mailbox.revision,
                 acl_confirmed: aclConfirmed, retry_revocation: retryRevocation,
@@ -249,10 +250,10 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
         });
     }
 
-    function saveAccess() {
-        if (!change) return;
-        if ('domain' in change) saveDomain(change.domain, change.enabled);
-        else saveMailbox(change.mailbox, change.enabled, change.retryRevocation);
+    async function saveAccess() {
+        if (!change || !call || working.current) return;
+        if ('domain' in change) await saveDomain(change.domain, change.enabled);
+        else await saveMailbox(change.mailbox, change.enabled, change.retryRevocation);
         setChange(undefined);
     }
 
@@ -337,7 +338,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
             {inventory && (
                 <>
                     {status?.error && <Alert variant="destructive"><AlertDescription>{status.error} Showing the saved inventory. New approvals require a successful refresh.</AlertDescription></Alert>}
-                    <p role="status" className="text-sm text-muted-foreground empty:hidden">{busy}</p>
+                    <p role="status" className="text-sm text-muted-foreground empty:hidden">{change ? '' : busy}</p>
                     <FeedbackMessage feedback={feedback} />
                     {(feedback?.error || emailFeedback?.error) && (
                         <Button variant="outline" className="w-fit" aria-disabled={!!busy} onClick={reloadSavedSettings}>Reload saved settings</Button>
@@ -358,7 +359,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
 
                     <Card>
                         <CardHeader>
-                            <CardTitle><h2 className="flex items-center gap-2 text-base"><Inbox className="size-4" aria-hidden="true" /> Mailbox access</h2></CardTitle>
+                            <CardTitle><h2 ref={mailboxAccessHeading} tabIndex={-1} className="flex items-center gap-2 text-base"><Inbox className="size-4" aria-hidden="true" /> Mailbox access</h2></CardTitle>
                             <CardDescription>{inventory.notice}</CardDescription>
                         </CardHeader>
                         <CardContent className="grid gap-4">
@@ -476,9 +477,14 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                 </>
             )}
 
-            <Dialog open={!!change} onOpenChange={(open) => { if (!open) setChange(undefined); }}>
+            <Dialog open={!!change} onOpenChange={(open) => { if (!open && !working.current) setChange(undefined); }}>
                 {change && (
-                    <DialogContent onCloseAutoFocus={(event) => { event.preventDefault(); accessControl.current?.focus(); }}>
+                    <DialogContent showCloseButton={!busy} onCloseAutoFocus={(event) => {
+                        event.preventDefault();
+                        const trigger = accessControl.current;
+                        if (trigger?.isConnected) trigger.focus();
+                        else mailboxAccessHeading.current?.focus();
+                    }}>
                         <DialogHeader>
                             <ShieldCheck className="size-5 text-muted-foreground" aria-hidden="true" />
                             <DialogTitle className="wrap-anywhere">
@@ -496,7 +502,7 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                             </DialogDescription>
                         </DialogHeader>
                         {reconnectOptions.length > 0 && (
-                            <fieldset className="grid max-h-45 gap-2 overflow-y-auto p-1">
+                            <fieldset disabled={!!busy} className="grid max-h-45 gap-2 overflow-y-auto p-1">
                                 <legend className="mb-2 text-sm font-medium">Mailboxes to reconnect</legend>
                                 {reconnectOptions.map(({ id, email }) => (
                                     <Label key={id} className="items-start gap-2 font-normal wrap-anywhere">
@@ -515,17 +521,19 @@ export function AdminSettings({ call, openingName, connectionFailed }: {
                         )}
                         {needsAcl && (
                             <Label className="items-start gap-2 font-normal">
-                                <Checkbox checked={aclConfirmed} onCheckedChange={(checked) => setAclConfirmed(checked === true)} />
+                                <Checkbox disabled={!!busy} checked={aclConfirmed} onCheckedChange={(checked) => setAclConfirmed(checked === true)} />
                                 I checked that Mailcow allows App Passwords for {changingMailbox ? 'this mailbox' : 'the selected mailboxes'}.
                             </Label>
                         )}
+                        <span role="status" className="sr-only">{busy}</span>
                         <DialogFooter>
-                            <DialogClose asChild><Button variant="outline">Cancel</Button></DialogClose>
-                            <Button type="button" disabled={needsAcl && !aclConfirmed} onClick={saveAccess}>
-                                {change.enabled
+                            <DialogClose asChild><Button variant="outline" disabled={!!busy}>Cancel</Button></DialogClose>
+                            <Button type="button" aria-busy={!!busy} disabled={!!busy || (needsAcl && !aclConfirmed)} onClick={saveAccess}>
+                                {busy && <LoaderCircle aria-hidden="true" className="motion-safe:animate-spin" />}
+                                {busy || (change.enabled
                                     ? changingDomain ? 'Enable domain' : 'Authorize mailbox'
                                     : changingDomain?.ai_enabled === false || ('mailbox' in change && change.retryRevocation)
-                                        ? 'Retry revocation' : changingDomain ? 'Disable domain' : 'Disable mailbox'}
+                                        ? 'Retry revocation' : changingDomain ? 'Disable domain' : 'Disable mailbox')}
                             </Button>
                         </DialogFooter>
                     </DialogContent>
